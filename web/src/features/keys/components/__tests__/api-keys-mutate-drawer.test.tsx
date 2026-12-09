@@ -369,9 +369,9 @@ describe('API key expiry across editing sessions', () => {
       await waitFor(() =>
         expect(findButton('Save changes', true)).toBeEnabled()
       )
-      expect(
-        screen.getByRole('button', { name: 'Never expires' })
-      ).toBeVisible()
+      const expiry = screen.getByRole('button', { name: 'Expiration Time' })
+      expect(expiry).toBeVisible()
+      expect(expiry).toHaveTextContent('Never expires')
       expect(screen.getByLabelText('Time')).toBeDisabled()
       fireEvent.click(findButton('Save changes', true))
       await waitFor(() =>
@@ -393,9 +393,9 @@ describe('API key expiry across editing sessions', () => {
       fireEvent.click(screen.getByRole('button', { name: '1 Month' }))
       expect(screen.getByLabelText('Time')).toBeEnabled()
       fireEvent.click(screen.getByRole('button', { name: action }))
-      expect(
-        screen.getByRole('button', { name: 'Never expires' })
-      ).toBeVisible()
+      const expiry = screen.getByRole('button', { name: 'Expiration Time' })
+      expect(expiry).toBeVisible()
+      expect(expiry).toHaveTextContent('Never expires')
       expect(screen.getByLabelText('Time')).toBeDisabled()
       fireEvent.click(findButton('Save changes', true))
       await waitFor(() => expect(payloads).toHaveLength(1))

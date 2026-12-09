@@ -308,7 +308,9 @@ describe('redemption drawer', () => {
     expect(screen.getByRole('button', { name: 'Loading...' })).toBeDisabled()
     detail.resolve({ data: { success: true, data: second } })
     await waitForLoadedForm()
-    expect(screen.getByRole('button', { name: 'Never expires' })).toBeVisible()
+    const expiry = screen.getByRole('button', { name: 'Expiration Time' })
+    expect(expiry).toBeVisible()
+    expect(expiry).toHaveTextContent('Never expires')
     expect(screen.getByLabelText('Time')).toBeDisabled()
     fireEvent.click(getSaveButton())
     await waitFor(() =>
@@ -332,9 +334,9 @@ describe('redemption drawer', () => {
       await waitForLoadedForm()
       await waitFor(() => expect(screen.getByLabelText('Time')).toBeEnabled())
       fireEvent.click(screen.getByRole('button', { name: action }))
-      expect(
-        screen.getByRole('button', { name: 'Never expires' })
-      ).toBeVisible()
+      const expiry = screen.getByRole('button', { name: 'Expiration Time' })
+      expect(expiry).toBeVisible()
+      expect(expiry).toHaveTextContent('Never expires')
       expect(screen.getByLabelText('Time')).toBeDisabled()
       fireEvent.click(getSaveButton())
       await waitFor(() =>
