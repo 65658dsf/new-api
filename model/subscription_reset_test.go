@@ -715,7 +715,7 @@ func TestSettleSubscriptionPreConsumeMarksSettledAndIsIdempotent(t *testing.T) {
 		StartTime:   now - 60,
 		EndTime:     now + 3600,
 		Status:      "active",
-		AmountTotal: 1000,
+		AmountTotal: 120,
 		AmountUsed:  100,
 	}
 	record := &SubscriptionPreConsumeRecord{
@@ -730,17 +730,21 @@ func TestSettleSubscriptionPreConsumeMarksSettledAndIsIdempotent(t *testing.T) {
 	require.NoError(t, DB.Create(sub).Error)
 	require.NoError(t, DB.Create(record).Error)
 
-	require.NoError(t, SettleSubscriptionPreConsume(record.RequestId, sub.Id, 25))
-	assert.EqualValues(t, 125, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	applied, err := SettleSubscriptionPreConsumeWithResult(record.RequestId, sub.Id, 25)
+	require.NoError(t, err)
+	assert.EqualValues(t, 20, applied)
+	assert.EqualValues(t, 120, getSubscriptionResetSub(t, sub.Id).AmountUsed)
 	var storedRecord SubscriptionPreConsumeRecord
 	require.NoError(t, DB.Where("request_id = ?", record.RequestId).First(&storedRecord).Error)
 	assert.Equal(t, "settled", storedRecord.Status)
 
 	// A retry must not apply the settlement delta twice.
-	require.NoError(t, SettleSubscriptionPreConsume(record.RequestId, sub.Id, 25))
-	assert.EqualValues(t, 125, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	applied, err = SettleSubscriptionPreConsumeWithResult(record.RequestId, sub.Id, 25)
+	require.NoError(t, err)
+	assert.Zero(t, applied)
+	assert.EqualValues(t, 120, getSubscriptionResetSub(t, sub.Id).AmountUsed)
 	require.NoError(t, RefundSubscriptionPreConsume(record.RequestId))
-	assert.EqualValues(t, 125, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+	assert.EqualValues(t, 120, getSubscriptionResetSub(t, sub.Id).AmountUsed)
 }
 
 func TestAdminDeleteUserSubscriptionHidesRecordAndKeepsAsyncBillingTarget(t *testing.T) {

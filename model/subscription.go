@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +136,8 @@ func subscriptionPlanCacheKey(id int) string {
 	return strconv.Itoa(id)
 }
 
+// InvalidateSubscriptionPlanCache drops a plan written on this node from the
+// cache and tells the other nodes to drop their copies.
 func InvalidateSubscriptionPlanCache(planId int) {
 	if planId <= 0 {
 		return
@@ -143,6 +146,16 @@ func InvalidateSubscriptionPlanCache(planId int) {
 	_, _ = cache.DeleteMany([]string{subscriptionPlanCacheKey(planId)})
 	infoCache := getSubscriptionPlanInfoCache()
 	_ = infoCache.Purge()
+	BumpSyncTopic(SyncTopicSubscriptionPlans)
+}
+
+// PurgeSubscriptionPlanCache drops every cached plan, so the next reads load
+// them from the database.
+func PurgeSubscriptionPlanCache() error {
+	if err := getSubscriptionPlanCache().Purge(); err != nil {
+		return err
+	}
+	return getSubscriptionPlanInfoCache().Purge()
 }
 
 // Subscription plan
@@ -2084,33 +2097,17 @@ func RefundSubscriptionPreConsume(requestId string) error {
 // marks the request's pre-consume record as settled. A settled record is
 // idempotent: retrying the same request does not apply the delta twice.
 func SettleSubscriptionPreConsume(requestId string, userSubscriptionId int, delta int64) error {
+	_, err := SettleSubscriptionPreConsumeWithResult(requestId, userSubscriptionId, delta)
+	return err
+}
+
+// SettleSubscriptionPreConsumeWithResult returns the newly applied amount,
+// including zero when the request was already settled.
+func SettleSubscriptionPreConsumeWithResult(requestId string, userSubscriptionId int, delta int64) (int64, error) {
 	if strings.TrimSpace(requestId) == "" {
-		return errors.New("requestId is empty")
+		return 0, errors.New("requestId is empty")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		var record SubscriptionPreConsumeRecord
-		if err := lockForUpdate(tx).
-			Where("request_id = ?", requestId).First(&record).Error; err != nil {
-			return err
-		}
-		if userSubscriptionId > 0 && record.UserSubscriptionId != userSubscriptionId {
-			return errors.New("subscription pre-consume record does not match subscription")
-		}
-		if record.Status == "settled" {
-			return nil
-		}
-		if record.Status == "refunded" {
-			return errors.New("subscription pre-consume already refunded")
-		}
-		if record.Status != "consumed" {
-			return fmt.Errorf("invalid subscription pre-consume status: %s", record.Status)
-		}
-		if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, delta); err != nil {
-			return err
-		}
-		record.Status = "settled"
-		return tx.Save(&record).Error
-	})
+	return settleSubscriptionDelta(requestId, userSubscriptionId, delta)
 }
 
 // ResetDueSubscriptions resets subscriptions whose next_reset_time has passed.
@@ -2241,4 +2238,83 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
 	}
 	sub.AmountUsed = newUsed
 	return tx.Save(&sub).Error
+}
+
+// SettleUserSubscriptionDelta applies a post-request settlement delta and
+// returns the amount actually applied to AmountUsed. Unlike
+// PostConsumeUserSubscriptionDelta, which refuses overruns during reservation,
+// a positive delta that exceeds the remaining allowance fills the subscription
+// to AmountTotal and logs the uncovered part so subsequent requests do not keep
+// passing small pre-consumes on an unexhausted plan.
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	if userSubscriptionId <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+	return settleSubscriptionDelta("", userSubscriptionId, delta)
+}
+
+func settleSubscriptionDelta(requestId string, userSubscriptionId int, delta int64) (applied int64, err error) {
+	var uncovered int64
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var record SubscriptionPreConsumeRecord
+		if requestId != "" {
+			if err := lockForUpdate(tx).
+				Where("request_id = ?", requestId).First(&record).Error; err != nil {
+				return err
+			}
+			if userSubscriptionId > 0 && record.UserSubscriptionId != userSubscriptionId {
+				return errors.New("subscription pre-consume record does not match subscription")
+			}
+			if record.Status == "settled" {
+				return nil
+			}
+			if record.Status == "refunded" {
+				return errors.New("subscription pre-consume already refunded")
+			}
+			if record.Status != "consumed" {
+				return fmt.Errorf("invalid subscription pre-consume status: %s", record.Status)
+			}
+			userSubscriptionId = record.UserSubscriptionId
+		}
+		if delta != 0 {
+			var sub UserSubscription
+			if err := lockForUpdate(tx).
+				Where("id = ?", userSubscriptionId).
+				First(&sub).Error; err != nil {
+				return err
+			}
+			charge := delta
+			if charge > 0 {
+				limit := int64(math.MaxInt64)
+				if sub.AmountTotal > 0 {
+					limit = sub.AmountTotal
+				}
+				charge = min(charge, max(limit-max(sub.AmountUsed, 0), 0))
+			}
+			newUsed := max(sub.AmountUsed+charge, 0)
+			applied = newUsed - sub.AmountUsed
+			sub.AmountUsed = newUsed
+			if err := tx.Save(&sub).Error; err != nil {
+				return err
+			}
+			if delta > 0 && applied < delta {
+				uncovered = delta - applied
+			}
+		}
+		if requestId == "" {
+			return nil
+		}
+		record.Status = "settled"
+		return tx.Save(&record).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	if uncovered > 0 {
+		common.SysLog(common.LogText("subscription %d exhausted at settlement, %d quota of the final delta uncovered", userSubscriptionId, uncovered))
+	}
+	return applied, nil
 }
