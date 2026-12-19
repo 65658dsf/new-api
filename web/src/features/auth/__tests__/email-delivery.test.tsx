@@ -32,6 +32,7 @@ import { api } from '@/lib/api'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 
 import { ForgotPassword } from '../forgot-password'
+import { UserAuthForm } from '../sign-in/components/user-auth-form'
 import { SignUp } from '../sign-up'
 import type { SystemStatus } from '../types'
 
@@ -42,18 +43,44 @@ async function renderAuthPage(page: typeof SignUp, status: SystemStatus) {
     routeTree: createRootRoute({ component: page }),
     history: createMemoryHistory({ initialEntries: ['/'] }),
   })
+  await router.load()
   render(
     <QueryClientProvider client={client}>
       <RouterProvider router={router} />
       <Toaster />
     </QueryClientProvider>
   )
-  await screen.findByRole('heading', { level: 2 })
+  return client
 }
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
+
+it.each([
+  { name: 'registration', page: SignUp },
+  { name: 'sign-in', page: () => <UserAuthForm /> },
+])(
+  'requires fresh consent when terms are re-enabled during $name',
+  async ({ page }) => {
+    const user = userEvent.setup()
+    const status = { user_agreement_enabled: true, github_oauth: true }
+    const client = await renderAuthPage(page, status)
+    const github = screen.getByRole('button', { name: /GitHub/ })
+    expect(github).toBeDisabled()
+    await user.click(screen.getByRole('checkbox'))
+    expect(github).toBeEnabled()
+    client.setQueryData(STATUS_QUERY_KEY, {
+      ...status,
+      user_agreement_enabled: false,
+    })
+    await waitFor(() => expect(screen.queryByRole('checkbox')).toBeNull())
+    expect(github).toBeEnabled()
+    client.setQueryData(STATUS_QUERY_KEY, status)
+    expect(await screen.findByRole('checkbox')).not.toBeChecked()
+    expect(github).toBeDisabled()
+  }
+)
 
 it('hides registration and email delivery when registration is closed', async () => {
   await renderAuthPage(SignUp, {
