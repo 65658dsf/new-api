@@ -13,9 +13,7 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-type sqliteMigrationDialector struct{ sqlite.Dialector }
-
-func (d sqliteMigrationDialector) Migrator(db *gorm.DB) gorm.Migrator {
+func (d sqliteDialector) Migrator(db *gorm.DB) gorm.Migrator {
 	return sqliteSchemaMigrator{d.Dialector.Migrator(db).(sqlite.Migrator)}
 }
 

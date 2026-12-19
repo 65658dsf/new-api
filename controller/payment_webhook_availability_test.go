@@ -5,12 +5,14 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
@@ -21,6 +23,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/stripe/stripe-go/v81/webhook"
 )
 
 func confirmPaymentComplianceForTest(t *testing.T) {
@@ -57,6 +60,64 @@ func TestStripeWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 
 	setting.StripePriceId = ""
 	require.False(t, isStripeWebhookEnabled())
+}
+
+func TestStripeWebhookCreditsOnlyTheBoundSessionAndRetriesFailedSettlement(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	apiSecret, webhookSecret, priceID := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	quotaPerUnit, redis := common.QuotaPerUnit, common.RedisEnabled
+	t.Cleanup(func() {
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = apiSecret, webhookSecret, priceID
+		common.QuotaPerUnit, common.RedisEnabled = quotaPerUnit, redis
+	})
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test", "whsec_test", "price_test"
+	common.QuotaPerUnit, common.RedisEnabled = 500000, false
+
+	for _, tc := range []struct {
+		name, event, session  string
+		expired               bool
+		wantStatus, wantQuota int
+	}{
+		{"expired signature", "completed", "cs_test_bound", true, http.StatusBadRequest, 100},
+		{"unrelated session with matching client reference", "completed", "cs_test_other", false, http.StatusInternalServerError, 100},
+		{"async settlement failed", "async_payment_succeeded", "cs_test_other", false, http.StatusInternalServerError, 100},
+		{"bound session credited once", "completed", "cs_test_bound", false, http.StatusOK, 1_000_100},
+		{"delayed payment credited once", "async_payment_succeeded", "cs_test_bound", false, http.StatusOK, 1_000_100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupTopUpTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.SubscriptionOrder{}, &model.Log{}))
+			user := model.User{Username: "stripe-test", Quota: 100}
+			require.NoError(t, db.Create(&user).Error)
+			order := model.TopUp{
+				UserId: user.Id, Amount: 2, Money: 2, TradeNo: stripeTradeNo("cs_test_bound"),
+				PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+			}
+			require.NoError(t, db.Create(&order).Error)
+
+			clientRef := ""
+			if tc.session != "cs_test_bound" {
+				clientRef = order.TradeNo
+			}
+			payload := fmt.Sprintf(`{"type":"checkout.session.%s","data":{"object":{"id":%q,"client_reference_id":%q,"status":"complete","payment_status":"paid","customer":"cus_test","amount_total":200,"currency":"usd"}}}`, tc.event, tc.session, clientRef)
+			unsigned := webhook.UnsignedPayload{Payload: []byte(payload), Secret: setting.StripeWebhookSecret}
+			if tc.expired {
+				unsigned.Timestamp = time.Now().Add(-time.Hour)
+			}
+			signature := webhook.GenerateTestSignedPayload(&unsigned).Header
+			for range 2 {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(payload))
+				ctx.Request.Header.Set("Stripe-Signature", signature)
+				StripeWebhook(ctx)
+				assert.Equal(t, tc.wantStatus, recorder.Code)
+				var saved model.User
+				require.NoError(t, db.First(&saved, user.Id).Error)
+				assert.Equal(t, tc.wantQuota, saved.Quota)
+			}
+		})
+	}
 }
 
 func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {

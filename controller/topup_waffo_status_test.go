@@ -18,7 +18,7 @@ import (
 	"gorm.io/gorm"
 )
 
-func setupWaffoStatusTestDB(t *testing.T) *gorm.DB {
+func setupTopUpTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
 	originalDB := model.DB
@@ -48,7 +48,7 @@ func setupWaffoStatusTestDB(t *testing.T) *gorm.DB {
 }
 
 func TestHandleWaffoPaymentOnlyClosesTerminalOrders(t *testing.T) {
-	db := setupWaffoStatusTestDB(t)
+	db := setupTopUpTestDB(t)
 	webhookHandler := core.NewWebhookHandler(&config.WaffoConfig{})
 
 	tests := []struct {
