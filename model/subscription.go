@@ -258,14 +258,25 @@ func (o *SubscriptionOrder) Update() error {
 }
 
 func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
+	order, _ := FindSubscriptionOrderByTradeNo(tradeNo)
+	return order
+}
+
+// FindSubscriptionOrderByTradeNo returns (nil, nil) for a missing order and
+// preserves database errors so webhook callers can request redelivery.
+func FindSubscriptionOrderByTradeNo(tradeNo string) (*SubscriptionOrder, error) {
 	if tradeNo == "" {
-		return nil
+		return nil, nil
 	}
 	var order SubscriptionOrder
-	if err := DB.Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
-		return nil
+	err := DB.Where("trade_no = ?", tradeNo).First(&order).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
 	}
-	return &order
+	if err != nil {
+		return nil, err
+	}
+	return &order, nil
 }
 
 // User subscription instance
@@ -722,7 +733,10 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var order SubscriptionOrder
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(&order).Error; err != nil {
-			return ErrSubscriptionOrderNotFound
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSubscriptionOrderNotFound
+			}
+			return err
 		}
 		if expectedPaymentProvider != "" && order.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
@@ -2104,10 +2118,7 @@ func SettleSubscriptionPreConsume(requestId string, userSubscriptionId int, delt
 // SettleSubscriptionPreConsumeWithResult returns the newly applied amount,
 // including zero when the request was already settled.
 func SettleSubscriptionPreConsumeWithResult(requestId string, userSubscriptionId int, delta int64) (int64, error) {
-	if strings.TrimSpace(requestId) == "" {
-		return 0, errors.New("requestId is empty")
-	}
-	return settleSubscriptionDelta(requestId, userSubscriptionId, delta)
+	return SettleRecordedSubscriptionQuota(requestId, userSubscriptionId, delta, nil)
 }
 
 // ResetDueSubscriptions resets subscriptions whose next_reset_time has passed.
@@ -2205,13 +2216,19 @@ func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*Subsc
 
 // Update subscription used amount by delta (positive consume more, negative refund).
 func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
+	return PostConsumeSubscriptionQuota(userSubscriptionId, delta, nil)
+}
+
+// PostConsumeSubscriptionQuota keeps the strict allowance check used for
+// reservations and realtime usage, including when a token is charged.
+func PostConsumeSubscriptionQuota(userSubscriptionId int, delta int64, token *SettlementToken) error {
 	if userSubscriptionId <= 0 {
 		return errors.New("invalid userSubscriptionId")
 	}
 	if delta == 0 {
 		return nil
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	return settleQuota(delta, token, 0, func(tx *gorm.DB) error {
 		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
 	})
 }
@@ -2247,18 +2264,37 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
 // to AmountTotal and logs the uncovered part so subsequent requests do not keep
 // passing small pre-consumes on an unexhausted plan.
 func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	return SettleSubscriptionQuota(userSubscriptionId, delta, nil)
+}
+
+// SettleSubscriptionQuota caps the plan charge but accounts for the full
+// request on the token, in the same transaction.
+func SettleSubscriptionQuota(userSubscriptionId int, delta int64, token *SettlementToken) (applied int64, err error) {
 	if userSubscriptionId <= 0 {
 		return 0, errors.New("invalid userSubscriptionId")
 	}
 	if delta == 0 {
 		return 0, nil
 	}
-	return settleSubscriptionDelta("", userSubscriptionId, delta)
+	return settleSubscriptionDelta("", userSubscriptionId, delta, token)
 }
 
-func settleSubscriptionDelta(requestId string, userSubscriptionId int, delta int64) (applied int64, err error) {
+// SettleRecordedSubscriptionQuota commits the request marker and both quota changes together.
+func SettleRecordedSubscriptionQuota(requestId string, userSubscriptionId int, delta int64, token *SettlementToken) (int64, error) {
+	if strings.TrimSpace(requestId) == "" {
+		return 0, errors.New("requestId is empty")
+	}
+	if delta == 0 {
+		token = nil
+	}
+	return settleSubscriptionDelta(requestId, userSubscriptionId, delta, token)
+}
+
+func settleSubscriptionDelta(requestId string, userSubscriptionId int, delta int64, token *SettlementToken) (applied int64, err error) {
 	var uncovered int64
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	alreadySettled := errors.New("subscription already settled")
+	err = settleQuota(delta, token, 0, func(tx *gorm.DB) error {
+		applied, uncovered = 0, 0
 		var record SubscriptionPreConsumeRecord
 		if requestId != "" {
 			if err := lockForUpdate(tx).
@@ -2269,7 +2305,7 @@ func settleSubscriptionDelta(requestId string, userSubscriptionId int, delta int
 				return errors.New("subscription pre-consume record does not match subscription")
 			}
 			if record.Status == "settled" {
-				return nil
+				return alreadySettled
 			}
 			if record.Status == "refunded" {
 				return errors.New("subscription pre-consume already refunded")
@@ -2310,6 +2346,9 @@ func settleSubscriptionDelta(requestId string, userSubscriptionId int, delta int
 		record.Status = "settled"
 		return tx.Save(&record).Error
 	})
+	if errors.Is(err, alreadySettled) {
+		return 0, nil
+	}
 	if err != nil {
 		return 0, err
 	}
