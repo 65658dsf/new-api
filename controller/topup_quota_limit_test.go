@@ -355,7 +355,7 @@ func TestTokenTopUpSettlement(t *testing.T) {
 	common.QuotaPerUnit = 500000
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionOrder{}))
 	user := model.User{Username: "token-topup", Group: "default", Quota: 7}
 	require.NoError(t, db.Create(&user).Error)
 	submit := func(amount int64) *httptest.ResponseRecorder {

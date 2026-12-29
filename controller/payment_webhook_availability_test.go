@@ -80,8 +80,9 @@ func TestStripeWebhookCreditsOnlyTheBoundSessionAndRetriesFailedSettlement(t *te
 		wantStatus, wantQuota int
 	}{
 		{"expired signature", "completed", "cs_test_bound", true, http.StatusBadRequest, 100},
-		{"unrelated session with matching client reference", "completed", "cs_test_other", false, http.StatusInternalServerError, 100},
-		{"async settlement failed", "async_payment_succeeded", "cs_test_other", false, http.StatusInternalServerError, 100},
+		{"unrelated session with matching client reference", "completed", "cs_test_other", false, http.StatusOK, 100},
+		{"unrelated async session", "async_payment_succeeded", "cs_test_other", false, http.StatusOK, 100},
+		{"failed credit can be retried", "async_payment_succeeded", "cs_test_bound", false, http.StatusServiceUnavailable, 100},
 		{"bound session credited once", "completed", "cs_test_bound", false, http.StatusOK, 1_000_100},
 		{"delayed payment credited once", "async_payment_succeeded", "cs_test_bound", false, http.StatusOK, 1_000_100},
 	} {
@@ -95,6 +96,9 @@ func TestStripeWebhookCreditsOnlyTheBoundSessionAndRetriesFailedSettlement(t *te
 				PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
 			}
 			require.NoError(t, db.Create(&order).Error)
+			if tc.wantStatus == http.StatusServiceUnavailable {
+				require.NoError(t, db.Exec("CREATE TRIGGER reject_credit BEFORE UPDATE ON users BEGIN SELECT RAISE(ABORT, 'credit failed'); END").Error)
+			}
 
 			clientRef := ""
 			if tc.session != "cs_test_bound" {
@@ -106,7 +110,11 @@ func TestStripeWebhookCreditsOnlyTheBoundSessionAndRetriesFailedSettlement(t *te
 				unsigned.Timestamp = time.Now().Add(-time.Hour)
 			}
 			signature := webhook.GenerateTestSignedPayload(&unsigned).Header
-			for range 2 {
+			for attempt := range 2 {
+				if attempt == 1 && tc.wantStatus == http.StatusServiceUnavailable {
+					require.NoError(t, db.Exec("DROP TRIGGER reject_credit").Error)
+					tc.wantStatus, tc.wantQuota = http.StatusOK, 1_000_100
+				}
 				recorder := httptest.NewRecorder()
 				ctx, _ := gin.CreateTestContext(recorder)
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/api/stripe/webhook", strings.NewReader(payload))
