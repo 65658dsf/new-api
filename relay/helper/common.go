@@ -14,6 +14,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -246,7 +247,7 @@ func writeStreamEvent(c *gin.Context, eventType, data string) error {
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
-	event.Data = fmt.Sprintf("data: %s", data)
+	event.Data = fmt.Sprintf("data: %s", service.ClientUpstreamEvent(data))
 	if err := event.Render(c.Writer); err != nil {
 		return err
 	}
@@ -254,6 +255,10 @@ func writeStreamEvent(c *gin.Context, eventType, data string) error {
 }
 
 func StringData(c *gin.Context, str string) error {
+	return writeStreamData(c, service.ClientUpstreamEvent(str))
+}
+
+func writeStreamData(c *gin.Context, str string) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
 	}
@@ -289,7 +294,7 @@ func ObjectData(c *gin.Context, object any) error {
 	if err != nil {
 		return fmt.Errorf("error marshalling object: %w", err)
 	}
-	return StringData(c, string(jsonData))
+	return writeStreamData(c, string(jsonData))
 }
 
 func Done(c *gin.Context) {
@@ -311,6 +316,7 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	apiError = service.ClientRelayError(apiError)
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})

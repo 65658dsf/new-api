@@ -244,6 +244,12 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 
 	changed := false
 	if visibility == logOtherVisibilityUser {
+		if stream, ok := values["stream_status"]; ok {
+			if public := common.UserStreamErrorFieldsJSON(string(stream)); public != string(stream) {
+				values["stream_status"] = json.RawMessage(public)
+				changed = true
+			}
+		}
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
 				delete(values, key)

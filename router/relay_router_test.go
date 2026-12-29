@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -17,6 +18,36 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestImageRelayUpstreamWalletErrorVisibility(t *testing.T) {
+	h := newRelayHarness(t)
+	previousLog, previousRetries := constant.ErrorLogEnabled, common.RetryTimes
+	constant.ErrorLogEnabled, common.RetryTimes = true, 0
+	t.Cleanup(func() { constant.ErrorLogEnabled, common.RetryTimes = previousLog, previousRetries })
+	const original = "Insufficient user quota, remaining quota: ＄-8.698418 (request id: upstream-id)"
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintf(w, `{"error":{"type":"new_api_error","code":"insufficient_user_quota","message":"%s","metadata":{"balance":-8.698418}}}`, original)
+	}
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "sk-upstream"))
+	result := h.post(t, "/v1/images/generations", `{"model":"`+relayTestModel+`","prompt":"a cat"}`)
+	require.Equal(t, http.StatusForbidden, result.status, result.body)
+	assert.JSONEq(t, `{"error":{"message":"api_key_spend_limit_exceeded","type":"api_key_spend_limit_exceeded","code":"api_key_spend_limit_exceeded","param":""}}`, result.body)
+	assert.Zero(t, result.quota)
+
+	var admin model.Log
+	require.NoError(t, model.LOG_DB.Where("type = ?", model.LogTypeError).First(&admin).Error)
+	model.FormatAdminLogs([]*model.Log{&admin})
+	assert.Contains(t, admin.Content, original)
+	assert.Contains(t, admin.Other, "insufficient_user_quota")
+	logs, err := model.GetLogByTokenId(h.tokenID)
+	require.NoError(t, err)
+	require.NotEmpty(t, logs)
+	assert.Equal(t, "api_key_spend_limit_exceeded", logs[0].Content)
+	assert.NotContains(t, logs[0].Other, "insufficient_user_quota")
+	assert.NotContains(t, logs[0].Other, "-8.698418")
+}
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)

@@ -421,6 +421,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			stopErr = socket.Stopped()
 		}
 		if stopErr == nil {
+			if incoming.kind == websocket.TextMessage {
+				incoming.body = []byte(service.ClientUpstreamEvent(string(incoming.body)))
+			}
 			return &incoming
 		}
 		openAIErr := stopErr.ToOpenAIError(common.UpstreamAddresses(c)...)
@@ -869,6 +872,9 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 }
 
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {
+	if kind == websocket.TextMessage {
+		message = []byte(service.ClientUpstreamEvent(string(message)))
+	}
 	s.clientWriteMu.Lock()
 	defer s.clientWriteMu.Unlock()
 	if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(message))); err != nil {
@@ -1050,7 +1056,7 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 	if status == 0 {
 		status = http.StatusInternalServerError
 	}
-	openaiErr := apiErr.ToOpenAIError(upstreamURLs...)
+	openaiErr := service.ClientRelayError(apiErr).ToOpenAIError(upstreamURLs...)
 	return common.Marshal(&responsesWSErrorEvent{
 		Type:     "error",
 		Status:   status,

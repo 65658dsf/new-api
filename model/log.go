@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 
 	"gorm.io/gorm"
 )
@@ -137,6 +138,22 @@ func FormatRootLogs(logs []*Log) {
 }
 
 func (log *Log) formatForViewer(visibility logOtherVisibility) {
+	if visibility == logOtherVisibilityUser && log.Type == LogTypeError {
+		code := gjson.Get(log.Other, "error_code").Str
+		kind := gjson.Get(log.Other, "error_type").Str
+		if kind != "new_api_error" && common.IsUpstreamWalletError(log.Content, code, kind) {
+			log.Content = common.APIKeySpendLimitExceeded
+			log.UpstreamRequestId = ""
+			// Keep request context, but do not expose alternate error details.
+			log.Other = common.MapToJsonStr(map[string]any{
+				"error_code":   common.APIKeySpendLimitExceeded,
+				"error_type":   common.APIKeySpendLimitExceeded,
+				"status_code":  gjson.Get(log.Other, "status_code").Int(),
+				"request_path": gjson.Get(log.Other, "request_path").Str,
+			})
+			return
+		}
+	}
 	if log.Type == LogTypeError || log.Type == LogTypeRefund {
 		log.Content = common.PublicErrorText(log.Content)
 	}

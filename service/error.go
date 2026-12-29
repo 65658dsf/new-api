@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/tidwall/gjson"
 )
 
 func MidjourneyErrorWrapper(code int, desc string) *taskdto.MidjourneyResponse {
@@ -101,6 +102,67 @@ func isClaudeThirdPartyExtraUsageMessage(message string) bool {
 		strings.Contains(lowerMessage, "settings/usage")
 }
 
+// An unstructured upstream response normally keeps only the HTTP status.
+// Retain the classification without exposing the raw body to other callers.
+type walletResponseError struct{ error }
+
+// ClientRelayError builds the outbound error without changing diagnostics,
+// retry decisions or the error passed to report hooks.
+func ClientRelayError(err *types.NewAPIError) *types.NewAPIError {
+	if err == nil || RelayErrorSource(err) != "upstream" {
+		return err
+	}
+	oai, _ := err.RelayError.(types.OpenAIError)
+	if _, wallet := err.Err.(walletResponseError); !wallet && !common.IsUpstreamWalletError(err.Error(), string(err.GetErrorCode()), oai.Type) {
+		return err
+	}
+	const limit = common.APIKeySpendLimitExceeded
+	return types.WithOpenAIError(types.OpenAIError{Message: limit, Type: limit, Code: limit}, err.StatusCode)
+}
+
+// ClientUpstreamEvent handles errors forwarded directly as SSE or WebSocket
+// events. Inspect only protocol error fields, never generated text.
+func ClientUpstreamEvent(data string) string {
+	if !strings.Contains(data, `"error"`) && !strings.Contains(data, `"upstream_error"`) {
+		return data
+	}
+	event := gjson.Parse(data)
+	kind := event.Get("type").Str
+	detail := event.Get("error")
+	if kind == "response.failed" {
+		detail = event.Get("response.error")
+	}
+	if !detail.Exists() && (kind == "error" || kind == "upstream_error") {
+		detail = event
+	}
+	message := detail.Get("message").Str
+	if detail.Type == gjson.String {
+		message = detail.Str
+	}
+	errorType := detail.Get("type").Str
+	if !common.IsUpstreamWalletError(message, detail.Get("code").Str, errorType) {
+		return data
+	}
+
+	const limit = common.APIKeySpendLimitExceeded
+	public := types.OpenAIError{Message: limit, Type: limit, Code: limit}
+	out := make(map[string]any)
+	for _, field := range []string{"type", "status", "event_id", "stream_id", "response_id", "sequence_number"} {
+		if value := event.Get(field); value.Exists() {
+			out[field] = json.RawMessage(value.Raw)
+		}
+	}
+	switch {
+	case kind == "response.failed":
+		out["response"] = map[string]any{"id": event.Get("response.id").Str, "status": "failed", "error": public}
+	case event.Get("error").Exists():
+		out["error"] = public
+	default:
+		out["message"], out["code"] = limit, limit
+	}
+	return common.MapToJsonStr(out)
+}
+
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
 	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
@@ -129,6 +191,9 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		} else {
 			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
 			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
+			if common.IsUpstreamWalletError(responseBodyText, "", "") {
+				newApiErr.Err = walletResponseError{newApiErr.Err}
+			}
 		}
 		return
 	}
@@ -157,6 +222,9 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		logger.LogError(ctx, common.LogText("bad response status code %d with empty error message, body: %s", resp.StatusCode, responseBodyPreview))
 	}
 	newApiErr = types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	if common.IsUpstreamWalletError("", gjson.Get(responseBodyText, "code").Str, gjson.Get(responseBodyText, "error.code").Str) {
+		newApiErr.Err = walletResponseError{newApiErr.Err}
+	}
 	if showBodyWhenFail {
 		newApiErr.Err = buildErrWithBody(newApiErr.Error())
 	}

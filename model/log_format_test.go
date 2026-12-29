@@ -9,6 +9,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestUpstreamWalletErrorLogVisibility(t *testing.T) {
+	const stream = `{"stream_status":{"errors":["Insufficient user quota, remaining quota: -8","other error"]}}`
+	const original = "Insufficient user quota, remaining quota: $0.01"
+	user := Log{Type: LogTypeConsume, Other: stream}
+	admin := user
+	local := Log{Type: LogTypeError, Content: original, Other: `{"error_type":"new_api_error","error_code":"insufficient_user_quota"}`}
+	formatUserLogs([]*Log{&user, &local}, 0)
+	FormatAdminLogs([]*Log{&admin})
+	assert.JSONEq(t, `{"stream_status":{"errors":["api_key_spend_limit_exceeded","other error"]}}`, user.Other)
+	assert.Equal(t, stream, admin.Other)
+	assert.Equal(t, original, local.Content)
+}
+
 // TestFormatUserLogsStripsQuotaSaturation verifies the admin-only quota
 // saturation marker (nested under other.admin_info) is removed for non-admin
 // log views, since formatUserLogs strips the whole admin_info object.

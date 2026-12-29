@@ -8,9 +8,46 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const APIKeySpendLimitExceeded = "api_key_spend_limit_exceeded"
+
+// IsUpstreamWalletError is for provider errors only. A local wallet rejection
+// can carry exactly the same code and text and must keep its own explanation.
+func IsUpstreamWalletError(message, code, errorType string) bool {
+	for _, value := range []string{code, errorType} {
+		switch strings.ToLower(value) {
+		case "insufficient_user_quota", "insufficient_quota", "insufficient_balance", "insufficient_funds",
+			"billing_hard_limit_reached", APIKeySpendLimitExceeded:
+			return true
+		}
+	}
+	lower := strings.ToLower(message)
+	for _, phrase := range []string{
+		"insufficient user quota", "wallet quota insufficient", "not enough quota to pre-consume",
+		"insufficient balance", "insufficient funds", "insufficient credits", "credit balance is too low",
+		"you exceeded your current quota", "billing hard limit has been reached",
+		"用户额度不足", "使用者額度不足", "用户配额不足", "预扣费额度失败", "預扣費額度失敗",
+		"余额不足", "餘額不足", "账户欠费", "钱包欠费",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
 // PublicErrorFieldsJSON protects diagnostic fields in stored records. Keep
 // other fields byte-for-byte, including configured URLs and large integers.
 func PublicErrorFieldsJSON(raw string) string {
+	return publicErrorFieldsJSON(raw, false)
+}
+
+// UserStreamErrorFieldsJSON also hides provider balances in stream diagnostics
+// shown in a customer's usage history.
+func UserStreamErrorFieldsJSON(raw string) string {
+	return publicErrorFieldsJSON(raw, true)
+}
+
+func publicErrorFieldsJSON(raw string, hideWallet bool) string {
 	if raw == "" {
 		return raw
 	}
@@ -59,7 +96,9 @@ func PublicErrorFieldsJSON(raw string) string {
 			})
 		case gjson.String:
 			if diagnostic {
-				if public := PublicErrorText(value.Str); public != value.Str {
+				if hideWallet && IsUpstreamWalletError(value.Str, "", "") {
+					replace(value, strconv.Quote(APIKeySpendLimitExceeded))
+				} else if public := PublicErrorText(value.Str); public != value.Str {
 					replace(value, strconv.Quote(public))
 				}
 			}
