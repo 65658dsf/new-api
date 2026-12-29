@@ -724,6 +724,26 @@ test('plugin loading failure can be retried while built-in providers remain sele
   expect(await screen.findByRole('option', { name: /Video A/ })).toBeVisible()
 })
 
+test('a provider with a null model list can be selected when creating a channel', async () => {
+  const originalGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/task_plugin_options') {
+      return {
+        data: { success: true, data: [{ ...loginPlugin, models: null }] },
+      }
+    }
+    return originalGet?.(url, config)
+  })
+  render(<ConfigurationHarness />)
+
+  const provider = await screen.findByRole('option', {
+    name: /^Account Plugin Plugin/,
+  })
+  expect(provider).toHaveTextContent('0 models')
+  await userEvent.click(provider)
+  expect(screen.getByRole('button', { name: 'Save and log in' })).toBeVisible()
+})
+
 test('a plugin that only processes requests is not offered as a channel provider', async () => {
   pluginOptions = [
     ...plugins,
