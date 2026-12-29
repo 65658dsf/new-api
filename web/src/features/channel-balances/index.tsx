@@ -1,0 +1,304 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Mail, Pencil, Plus, RefreshCw, Trash2, Wallet } from 'lucide-react'
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { EmptyState } from '@/components/empty-state'
+import { ErrorState } from '@/components/error-state'
+import { SectionPageLayout } from '@/components/layout'
+import { LoadingState } from '@/components/loading-state'
+import { StatusBadge } from '@/components/status-badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent } from '@/components/ui/card'
+import { toIntlLocale } from '@/i18n/languages'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
+import { formatCurrencyFromUSD } from '@/lib/currency'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
+
+import { listMonitors, type Monitor, monitorQueryKey, runMonitor } from './api'
+import { AccountDialog } from './components/account-dialog'
+
+export function ChannelBalances() {
+  const { t } = useTranslation()
+  const user = useAuthStore((state) => state.auth.user)
+  const canManage = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
+  )
+  const [editing, setEditing] = useState<Monitor | null>()
+  const accounts = useQuery({
+    queryKey: monitorQueryKey,
+    queryFn: listMonitors,
+    refetchInterval: 10000,
+    retry: false,
+  })
+  return (
+    <SectionPageLayout>
+      <SectionPageLayout.Title>{t('Channel balances')}</SectionPageLayout.Title>
+      <SectionPageLayout.Actions>
+        {canManage && (
+          <Button onClick={() => setEditing(null)}>
+            <Plus />
+            {t('Add account')}
+          </Button>
+        )}
+      </SectionPageLayout.Actions>
+      <SectionPageLayout.Content>
+        <p className='text-muted-foreground mb-5 text-sm'>
+          {t(
+            'Checks send one alert at or below the threshold. Alerts reset after recovery.'
+          )}
+        </p>
+        {accounts.isPending && <LoadingState />}
+        {accounts.isError && (
+          <ErrorState onRetry={() => void accounts.refetch()} />
+        )}
+        {accounts.data?.length === 0 && (
+          <EmptyState
+            bordered
+            icon={Wallet}
+            title={t('No monitored accounts')}
+          />
+        )}
+        {accounts.data && accounts.data.length > 0 && (
+          <div className='grid gap-4 lg:grid-cols-2 2xl:grid-cols-3'>
+            {accounts.data.map((account) => (
+              <AccountCard
+                key={account.id}
+                account={account}
+                checking={account.busy_until * 1000 > accounts.dataUpdatedAt}
+                onEdit={canManage ? () => setEditing(account) : undefined}
+              />
+            ))}
+          </div>
+        )}
+        {editing !== undefined && canManage && (
+          <AccountDialog
+            account={editing ?? undefined}
+            onClose={() => setEditing(undefined)}
+          />
+        )}
+      </SectionPageLayout.Content>
+    </SectionPageLayout>
+  )
+}
+
+function AccountCard({
+  account,
+  checking,
+  onEdit,
+}: {
+  account: Monitor
+  checking: boolean
+  onEdit?: (() => void) | undefined
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const currency = { locale, digitsLarge: 2, digitsSmall: 4, abbreviate: false }
+  const client = useQueryClient()
+  const [deleting, setDeleting] = useState(false)
+  const mutation = useMutation({
+    mutationFn: runMonitor,
+    retry: false,
+    onSuccess: (result, { action }) => {
+      if (action === 'delete') {
+        setDeleting(false)
+        toast.success(t('Deleted successfully'))
+        return
+      }
+      const status = result?.status
+      if (status === 'normal') toast.success(t('Balance above threshold'))
+      else if (status === 'accepted') {
+        toast.success(t('Email accepted by provider'))
+      } else if (
+        status === 'suppressed' &&
+        result?.account.mail_status === 'accepted'
+      ) {
+        toast.info(t('Alert already accepted'))
+      } else if (status === 'unknown' || status === 'suppressed') {
+        toast.warning(t('Delivery uncertain. Automatic retries paused.'))
+      } else if (status === 'USER_QUOTA_MISSING') {
+        toast.error(t('Enable user quota queries on the upstream API key.'))
+      } else toast.error(t('Operation failed'), { description: status })
+    },
+    onError: (error) => handleServerError(error),
+    onSettled: () => client.invalidateQueries({ queryKey: monitorQueryKey }),
+  })
+  const {
+    id,
+    balance,
+    threshold,
+    mail_status: mail,
+    query_error: problem,
+  } = account
+  const low = balance !== null && balance <= threshold
+  const busy = mutation.isPending || checking
+  let lastMail = mail
+  if (mail === 'accepted') lastMail = t('Email accepted by provider')
+  if (mail === 'unknown') {
+    lastMail = t('Delivery uncertain. Automatic retries paused.')
+  }
+  let errorMessage = problem
+  if (problem === 'USER_QUOTA_MISSING') {
+    errorMessage = t('Enable user quota queries on the upstream API key.')
+  }
+  if (problem === 'CREDENTIALS_UNAVAILABLE') {
+    errorMessage = t(
+      'Configure a persistent CRYPTO_SECRET or SESSION_SECRET and re-enter both secrets'
+    )
+  }
+  return (
+    <Card className='min-w-0'>
+      <CardContent className='flex h-full flex-col gap-4'>
+        <div className='flex items-start justify-between gap-3'>
+          <div className='min-w-0'>
+            <h2 className='truncate font-semibold' title={account.name}>
+              {account.name}
+            </h2>
+            <p
+              className='text-muted-foreground truncate text-xs'
+              title={account.base_url}
+            >
+              {account.base_url}
+            </p>
+          </div>
+          <StatusBadge
+            variant={account.enabled ? 'success' : 'neutral'}
+            label={account.enabled ? t('Automatic checks') : t('Disabled')}
+          />
+        </div>
+        <div className='flex flex-wrap items-center gap-2'>
+          <span className='text-2xl font-semibold tabular-nums'>
+            {formatCurrencyFromUSD(balance, currency)}
+          </span>
+          {problem ? (
+            <StatusBadge variant='warning' label={t('Check failed')} />
+          ) : (
+            low && <StatusBadge variant='warning' label={t('Low balance')} />
+          )}
+        </div>
+        <dl className='[&_dt]:text-muted-foreground grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm [&_dd]:text-end [&_dd]:wrap-anywhere'>
+          <dt>{t('Alert threshold')}</dt>
+          <dd>{formatCurrencyFromUSD(threshold, currency)}</dd>
+          <dt>{t('Admin email')}</dt>
+          <dd>{account.email}</dd>
+          <dt>{t('Last check')}</dt>
+          <dd>
+            {account.checked_at
+              ? formatTimestampToDate(account.checked_at)
+              : t('Not checked')}
+          </dd>
+          {account.enabled && (
+            <>
+              <dt>{t('Next check')}</dt>
+              <dd>
+                {formatTimestampToDate(account.next_check)} ·{' '}
+                {formatNumber(account.interval_seconds, locale)} {t('seconds')}
+              </dd>
+            </>
+          )}
+          {mail && (
+            <>
+              <dt>{t('Email alert')}</dt>
+              <dd
+                className={
+                  mail === 'accepted' ? 'text-success' : 'text-destructive'
+                }
+              >
+                {lastMail}
+                <br />
+                {formatTimestampToDate(account.mail_at)}
+              </dd>
+            </>
+          )}
+        </dl>
+        {problem && (
+          <p className='text-destructive text-sm wrap-anywhere' role='alert'>
+            {errorMessage}
+            {balance !== null && ` ${t('Showing the last known balance.')}`}
+          </p>
+        )}
+        {onEdit && (
+          <div className='mt-auto flex flex-wrap items-center gap-2 border-t pt-4'>
+            <Button
+              size='sm'
+              disabled={busy}
+              onClick={() => mutation.mutate({ id, action: 'check' })}
+            >
+              <RefreshCw className={busy ? 'animate-spin' : undefined} />
+              {t('Check now')}
+            </Button>
+            <Button
+              size='sm'
+              variant='outline'
+              disabled={busy}
+              onClick={() => mutation.mutate({ id, action: 'test-email' })}
+            >
+              <Mail />
+              {t('Send test email')}
+            </Button>
+            <Button
+              size='icon-sm'
+              variant='ghost'
+              className='ms-auto'
+              aria-label={t('Edit')}
+              disabled={busy}
+              onClick={onEdit}
+            >
+              <Pencil />
+            </Button>
+            <Button
+              size='icon-sm'
+              variant='ghost'
+              aria-label={t('Delete')}
+              disabled={busy}
+              onClick={() => setDeleting(true)}
+            >
+              <Trash2 />
+            </Button>
+            <ConfirmDialog
+              open={deleting}
+              onOpenChange={setDeleting}
+              title={t('Delete Account')}
+              desc={t(
+                'Stop monitoring {{name}} and delete its saved credentials?',
+                { name: account.name }
+              )}
+              confirmText={t('Delete')}
+              destructive
+              isLoading={mutation.isPending}
+              handleConfirm={() => mutation.mutate({ id, action: 'delete' })}
+            />
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  )
+}

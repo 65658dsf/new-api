@@ -1,0 +1,228 @@
+package service
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"math"
+	"net/mail"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
+)
+
+type MonitorInput struct {
+	Name            string   `json:"name"`
+	BaseURL         string   `json:"base_url"`
+	Token           string   `json:"token"`
+	Email           string   `json:"email"`
+	ClientID        string   `json:"client_id"`
+	ClientSecret    string   `json:"client_secret"`
+	Threshold       *float64 `json:"threshold"`
+	IntervalSeconds int      `json:"interval_seconds"`
+	Enabled         bool     `json:"enabled"`
+}
+
+type monitorCredentials struct{ Token, Secret string }
+
+var ErrMonitorConfig = errors.New("invalid balance monitor configuration")
+var ErrMonitorKey = errors.New("balance monitor encryption key unavailable")
+
+// Only a persistent installation key can protect credentials across restarts.
+// Bind the ciphertext to its destinations to prevent credential substitution.
+func monitorCipher() (cipher.AEAD, error) {
+	if os.Getenv("CRYPTO_SECRET") == "" && os.Getenv("SESSION_SECRET") == "" {
+		return nil, ErrMonitorKey
+	}
+	key := sha256.Sum256([]byte("new-api/balance-monitor/v1\x00" + common.CryptoSecret))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func monitorSecrets(m *model.ChannelBalanceMonitor) (monitorCredentials, error) {
+	var secrets monitorCredentials
+	box, err := monitorCipher()
+	if err != nil {
+		return secrets, err
+	}
+	data, err := base64.StdEncoding.DecodeString(m.Credentials)
+	if err != nil {
+		return secrets, ErrMonitorKey
+	}
+	clear, err := box.Open(nil, nil, data, []byte(m.BaseURL+"\x00"+m.ClientID))
+	if err != nil || common.Unmarshal(clear, &secrets) != nil || secrets.Token == "" || secrets.Secret == "" {
+		return monitorCredentials{}, ErrMonitorKey
+	}
+	return secrets, nil
+}
+
+func SaveBalanceMonitor(ctx context.Context, id int, input MonitorInput) (*model.ChannelBalanceMonitor, error) {
+	base := strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	u, err := url.Parse(base)
+	input.Name = strings.TrimSpace(input.Name)
+	input.ClientID = strings.TrimSpace(input.ClientID)
+	input.Email = strings.TrimSpace(input.Email)
+	addr, mailErr := mail.ParseAddress(input.Email)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(base, "?#\\ \t\r\n") || len(base) > 1024 ||
+		input.Name == "" || len(input.Name) > 128 || strings.IndexFunc(input.Name, unicode.IsControl) >= 0 ||
+		mailErr != nil || addr.Address != input.Email || len(input.Email) > 254 || strings.ContainsAny(input.Email, ",;<>") ||
+		input.ClientID == "" || len(input.ClientID) > 255 || strings.IndexFunc(input.ClientID, unicode.IsControl) >= 0 ||
+		input.Threshold == nil || *input.Threshold < 0 || math.IsNaN(*input.Threshold) || math.IsInf(*input.Threshold, 0) ||
+		input.IntervalSeconds < 60 || input.IntervalSeconds > 86400 || len(input.Token) > 4096 || len(input.ClientSecret) > 4096 ||
+		strings.IndexFunc(input.Token, unicode.IsSpace) >= 0 || strings.IndexFunc(input.Token, unicode.IsControl) >= 0 {
+		return nil, ErrMonitorConfig
+	}
+	m := &model.ChannelBalanceMonitor{}
+	tokenChanged := input.Token != ""
+	if id != 0 {
+		m, err = model.GetBalanceMonitor(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if m.BusyUntil > time.Now().Unix() {
+			return nil, model.ErrMonitorChanged
+		}
+		old, err := monitorSecrets(m)
+		if err != nil && (input.Token == "" || input.ClientSecret == "") {
+			return nil, err
+		}
+		if err == nil {
+			tokenChanged = tokenChanged && input.Token != old.Token
+			if input.Token == "" && base == m.BaseURL {
+				input.Token = old.Token
+			}
+			if input.ClientSecret == "" && input.ClientID == m.ClientID {
+				input.ClientSecret = old.Secret
+			}
+		}
+	}
+	if input.Token == "" || strings.TrimSpace(input.ClientSecret) == "" {
+		return nil, ErrMonitorConfig
+	}
+	box, err := monitorCipher()
+	if err != nil {
+		return nil, err
+	}
+	clear, err := common.Marshal(monitorCredentials{Token: input.Token, Secret: input.ClientSecret})
+	if err != nil {
+		return nil, err
+	}
+	if base != m.BaseURL || tokenChanged {
+		m.Balance, m.CheckedAt, m.QueryError = nil, 0, ""
+	}
+	if m.Balance == nil || m.Email != input.Email || m.Threshold != *input.Threshold || m.ClientID != input.ClientID {
+		m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
+	}
+	m.Name, m.BaseURL, m.ClientID, m.Email = input.Name, base, input.ClientID, input.Email
+	m.Credentials = base64.StdEncoding.EncodeToString(box.Seal(nil, nil, clear, []byte(base+"\x00"+input.ClientID)))
+	m.Threshold, m.IntervalSeconds, m.Enabled = *input.Threshold, input.IntervalSeconds, input.Enabled
+	m.NextCheck = 0
+	return m, m.Store(ctx)
+}
+
+func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, testMail bool) (string, error) {
+	now := time.Now().Unix()
+	if m.BusyUntil > now {
+		return "", model.ErrMonitorChanged
+	}
+	secrets, err := monitorSecrets(m)
+	if err != nil {
+		if !testMail {
+			m.QueryError, m.CheckedAt = "CREDENTIALS_UNAVAILABLE", now
+			m.NextCheck = now + int64(m.IntervalSeconds)
+			if saveErr := m.Store(ctx); saveErr != nil {
+				return "", saveErr
+			}
+		}
+		return "", err
+	}
+	m.BusyUntil = now + 90
+	if err = m.Store(ctx); err != nil {
+		return "", err
+	}
+	// Finish even if the initiating browser disconnects after the request.
+	run, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+	defer cancel()
+	var status string
+	if testMail {
+		status = sendMonitorMail(run, m, secrets.Secret, common.GetUUID(), i18n.Translate("", i18n.MsgBalanceTestSubject), i18n.Translate("", i18n.MsgBalanceTestBody, map[string]any{"Name": m.Name}))
+	} else {
+		amount, problem := queryMonitorBalance(run, m.BaseURL, secrets.Token)
+		m.CheckedAt, m.QueryError = time.Now().Unix(), problem
+		status = problem
+		if problem == "" {
+			m.Balance = &amount
+			switch {
+			case amount > m.Threshold:
+				m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
+				status = "normal"
+			case m.MailStatus == "accepted" || m.MailStatus == "unknown":
+				status = "suppressed"
+			default:
+				if m.AlertKey == "" {
+					m.AlertKey = common.GetUUID()
+					m.AlertText = monitorAlertText(m)
+					// Freeze the request before sending so a lost acknowledgement or a
+					// process restart retries exactly the same message with the same key.
+					if err = m.Store(run); err != nil {
+						return "", err
+					}
+				}
+				subject, body, _ := strings.Cut(m.AlertText, "\n")
+				status = sendMonitorMail(run, m, secrets.Secret, m.AlertKey, subject, body)
+				m.MailStatus, m.MailAt = status, time.Now().Unix()
+				if status == "rejected" || status == "not_sent" {
+					m.AlertKey, m.AlertText = "", ""
+				}
+			}
+		}
+		m.NextCheck = time.Now().Unix() + int64(m.IntervalSeconds)
+	}
+	m.BusyUntil = 0
+	save, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer stop()
+	return status, m.Store(save)
+}
+
+func StartBalanceMonitors() {
+	if !common.IsMasterNode {
+		return
+	}
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			ctx := context.Background()
+			rows, err := model.ListBalanceMonitors(ctx, time.Now().Unix())
+			if err != nil {
+				common.SysError(common.LogText("Balance monitor scan failed"))
+				continue
+			}
+			var group sync.WaitGroup
+			slots := make(chan struct{}, 4)
+			for i := range rows {
+				slots <- struct{}{}
+				group.Go(func() {
+					defer func() { <-slots }()
+					if _, err := RunBalanceMonitor(ctx, &rows[i], false); err != nil && !errors.Is(err, model.ErrMonitorChanged) {
+						common.SysError(common.LogText("Balance monitor check failed for account %d", rows[i].Id))
+					}
+				})
+			}
+			group.Wait()
+		}
+	}()
+}

@@ -78,8 +78,13 @@ var accessTokenExemptRoutes = []string{
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
 // channelPermissionRoutes.
 var accessTokenHelperRoutes = map[string]authz.Permission{
-	"GET /api/task_plugin_options": authz.TaskPluginBind,
-	"GET /api/audit":               authz.AuditRead,
+	"GET /api/channel/balance-monitors":              authz.ChannelRead,
+	"POST /api/channel/balance-monitors":             authz.ChannelSensitiveWrite,
+	"POST /api/channel/balance-monitors/:id":         authz.ChannelSensitiveWrite,
+	"POST /api/channel/balance-monitors/:id/delete":  authz.ChannelSensitiveWrite,
+	"POST /api/channel/balance-monitors/:id/:action": authz.ChannelSensitiveWrite,
+	"GET /api/task_plugin_options":                   authz.TaskPluginBind,
+	"GET /api/audit":                                 authz.AuditRead,
 }
 
 func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
@@ -146,6 +151,19 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	}
 }
 
+func authorizeDashboardRequest(t *testing.T, req *http.Request, name string, role int, scope string) {
+	t.Helper()
+	user := model.User{Username: name, AffCode: name, Role: role, Group: "default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&user).Error)
+	suffix, err := common.GenerateRandomCharsKey(43)
+	require.NoError(t, err)
+	raw := model.AccessTokenPrefix + suffix
+	token := model.UserAccessToken{Name: name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+	require.NoError(t, token.SetScopes([]string{scope}))
+	require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+	req.Header.Set("Authorization", "Bearer "+raw)
+}
+
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}))
@@ -163,21 +181,55 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/data/perf-metrics/summary", nil)
 			if tc.role != 0 {
-				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
-				require.NoError(t, model.DB.Create(&user).Error)
-				suffix, err := common.GenerateRandomCharsKey(43)
-				require.NoError(t, err)
-				raw := model.AccessTokenPrefix + suffix
-				token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
-				require.NoError(t, token.SetScopes([]string{tc.scope}))
-				require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
-				req.Header.Set("Authorization", "Bearer "+raw)
+				authorizeDashboardRequest(t, req, tc.name, tc.role, tc.scope)
 			}
 			recorder := httptest.NewRecorder()
 			engine.ServeHTTP(recorder, req)
 			assert.Equal(t, tc.want, recorder.Code)
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
 		})
+	}
+}
+
+func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	t.Setenv("CRYPTO_SECRET", "monitor-fixture")
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.ChannelBalanceMonitor{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	common.IsMasterNode = true
+	require.NoError(t, authz.Init(model.DB))
+	engine := gin.New()
+	SetApiRouter(engine)
+	const path = "/api/channel/balance-monitors"
+	const payload = `{"name":"fixture","base_url":"https://upstream.example","email":"admin@example.org","token":"sk-upstream","client_id":"app","client_secret":"app-secret","threshold":5000,"interval_seconds":60,"enabled":false}`
+	for _, tc := range []struct {
+		name           string
+		role           int
+		grant          authz.Permission
+		method, suffix string
+		want           int
+	}{
+		{"guest", 0, authz.ChannelRead, http.MethodGet, "", http.StatusUnauthorized},
+		{"write", common.RoleRootUser, authz.ChannelSensitiveWrite, http.MethodPost, "", http.StatusOK},
+		{"read", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "", http.StatusOK},
+		{"edit", common.RoleRootUser, authz.ChannelRead, http.MethodPost, "/1", http.StatusForbidden},
+		{"trigger", common.RoleAdminUser, authz.ChannelRead, http.MethodPost, "/1/test-email", http.StatusForbidden},
+		{"delete", common.RoleAdminUser, authz.ChannelRead, http.MethodPost, "/1/delete", http.StatusForbidden},
+	} {
+		req := httptest.NewRequest(tc.method, path+tc.suffix, strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.role != 0 {
+			authorizeDashboardRequest(t, req, tc.name, tc.role, service.AccessTokenScopeOf(tc.grant))
+		}
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		require.Equal(t, tc.want, recorder.Code, tc.name)
+		body := recorder.Body.String()
+		assert.NotContains(t, body, "sk-upstream")
+		assert.NotContains(t, body, "app-secret")
+		if tc.want == http.StatusOK {
+			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+			assert.Contains(t, body, `"name":"fixture"`, tc.name)
+		}
 	}
 }
 

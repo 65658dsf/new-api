@@ -61,6 +61,11 @@ const (
 const (
 	MsgUserDefaultTokenName = "user.default_token_name"
 
+	MsgBalanceAlertSubject = "email.balance_alert.subject"
+	MsgBalanceAlertBody    = "email.balance_alert.body"
+	MsgBalanceTestSubject  = "email.balance_test.subject"
+	MsgBalanceTestBody     = "email.balance_test.body"
+
 	MsgEmailVerificationSubject  = "email.verification.subject"
 	MsgEmailVerificationGreeting = "email.verification.greeting"
 	MsgEmailVerificationCode     = "email.verification.code"

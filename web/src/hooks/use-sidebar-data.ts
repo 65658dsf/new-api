@@ -45,6 +45,11 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { getAdminInvoicePendingCount } from '@/features/invoices/api'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  hasPermission,
+} from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -56,7 +61,8 @@ import { useAuthStore } from '@/stores/auth-store'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
-  const userRole = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
+  const user = useAuthStore((state) => state.auth.user)
+  const userRole = user?.role ?? ROLE.GUEST
   const isAdmin = userRole >= ROLE.ADMIN
   const pendingInvoiceCountQuery = useQuery({
     queryKey: ['dashboard', 'invoice-applications', 'pending-count'],
@@ -164,6 +170,19 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/channels',
             icon: Radio,
           },
+          ...(hasPermission(
+            user,
+            ADMIN_PERMISSION_RESOURCES.CHANNEL,
+            ADMIN_PERMISSION_ACTIONS.READ
+          )
+            ? [
+                {
+                  title: t('Channel balances'),
+                  url: '/channel-balances' as const,
+                  icon: Wallet,
+                },
+              ]
+            : []),
           {
             title: t('Models'),
             url: '/models/metadata',
