@@ -66,9 +66,15 @@ beforeEach(() => {
       user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
     },
   })
-  vi.spyOn(api, 'get').mockResolvedValue({
-    data: { success: true, data: [account] },
-  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === `${path}/mail`
+          ? { email: account.email, client_id: account.client_id }
+          : [account],
+    },
+  }))
 })
 afterEach(() => {
   cleanup()
@@ -116,7 +122,8 @@ test('editing keeps credentials private and changing the destination requires a 
   await user.click(await screen.findByRole('button', { name: 'Edit' }))
   const token = await screen.findByLabelText('Upstream API key')
   expect(token).toHaveValue('')
-  expect(screen.getByLabelText('Client Secret')).toHaveValue('')
+  expect(screen.queryByLabelText('Client Secret')).toBeNull()
+  expect(screen.queryByLabelText('Admin email')).toBeNull()
   const address = screen.getByDisplayValue(account.base_url)
   await user.clear(address)
   await user.type(address, 'https://other.example')
@@ -131,11 +138,63 @@ test('editing keeps credentials private and changing the destination requires a 
       expect.objectContaining({
         base_url: 'https://other.example',
         token: 'sk-example',
-        client_secret: '',
         interval_seconds: 60,
         threshold: 5000,
       })
     )
+  )
+})
+
+test('the shared sender retains its secret only for the same client', async () => {
+  const user = userEvent.setup()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  openPage()
+  await screen.findByText(account.name)
+  await user.click(screen.getByRole('button', { name: 'Email settings' }))
+  const secret = await screen.findByLabelText('Client Secret')
+  expect(secret).toHaveValue('')
+  const id = screen.getByLabelText('Client ID')
+  await user.type(id, '2')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  expect(await screen.findByText('This field is required')).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
+  await user.clear(id)
+  await user.type(id, account.client_id)
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(`${path}/mail`, {
+      email: account.email,
+      client_id: account.client_id,
+      client_secret: '',
+    })
+  )
+})
+
+test('a new account only submits upstream and monitoring fields', async () => {
+  const user = userEvent.setup()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  openPage()
+  await user.click(await screen.findByRole('button', { name: 'Add account' }))
+  await user.type(await screen.findByLabelText('Name'), 'Second')
+  await user.type(
+    screen.getByLabelText('API Base URL'),
+    'https://second.example'
+  )
+  await user.type(screen.getByLabelText('Upstream API key'), 'sk-second')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(path, {
+      name: 'Second',
+      base_url: 'https://second.example',
+      token: 'sk-second',
+      threshold: 10,
+      interval_seconds: 300,
+      enabled: true,
+    })
   )
 })
 
@@ -163,4 +222,5 @@ test('read-only admins see stale balance warnings without action buttons', async
   )
   expect(screen.queryByRole('button', { name: 'Check now' })).toBeNull()
   expect(screen.queryByRole('button', { name: 'Add account' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Email settings' })).toBeNull()
 })

@@ -10,6 +10,7 @@
   "Auto selected group: %s": "Auto 分组选定: %s",
   "Auto selecting group: %s, priorityRetry: %d": "Auto 分组尝试: %s, priorityRetry: %d",
   "Balance monitor check failed for account %d": "余额监控账户 %d 检查失败",
+  "Balance monitor mail settings import failed": "余额监控邮件设置导入失败",
   "Balance monitor scan failed": "扫描余额监控账户失败",
   "Batch task %s already transitioned by another process, skip billing": "批量轮询: 任务 %s 的状态已由其他进程更新，跳过计费",
   "Batch task %s reached terminal status without data; preserving existing task data": "批量轮询: 任务 %s 已结束，但上游没有返回数据，保留已有的任务数据",

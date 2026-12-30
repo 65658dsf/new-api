@@ -19,10 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import { z } from 'zod'
 
-export function monitorSchema(
-  t: TFunction,
-  previous?: { base_url: string; client_id: string }
-) {
+export function monitorSchema(t: TFunction, previous?: { base_url: string }) {
   const required = t('This field is required')
   const invalid = t('Invalid parameters')
   return z
@@ -41,13 +38,6 @@ export function monitorSchema(
         .int(invalid)
         .min(60, invalid)
         .max(86400, invalid),
-      email: z
-        .string()
-        .trim()
-        .email(t('Invalid email address'))
-        .max(254, invalid),
-      client_id: z.string().trim().min(1, required).max(255, invalid),
-      client_secret: z.string().trim().max(4096, invalid),
       enabled: z.boolean(),
     })
     .superRefine((value, ctx) => {
@@ -57,14 +47,28 @@ export function monitorSchema(
       ) {
         ctx.addIssue({ code: 'custom', path: ['token'], message: required })
       }
-      if (!value.client_secret && previous?.client_id !== value.client_id) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['client_secret'],
-          message: required,
-        })
-      }
     })
 }
 
 export type MonitorForm = z.infer<ReturnType<typeof monitorSchema>>
+
+export function mailSchema(t: TFunction, previousID?: string) {
+  const required = t('This field is required')
+  const invalid = t('Invalid parameters')
+  return z
+    .object({
+      email: z
+        .string()
+        .trim()
+        .email(t('Invalid email address'))
+        .max(254, invalid),
+      client_id: z.string().trim().min(1, required).max(255, invalid),
+      client_secret: z.string().trim().max(4096, invalid),
+    })
+    .refine(
+      (value) => !!value.client_secret || previousID === value.client_id,
+      { path: ['client_secret'], message: required }
+    )
+}
+
+export type MailForm = z.infer<ReturnType<typeof mailSchema>>

@@ -24,6 +24,29 @@ func monitorError(c *gin.Context, err error) {
 	}
 }
 
+func GetBalanceMailSettings(c *gin.Context) {
+	settings, err := service.BalanceMailSettings(c.Request.Context())
+	if err != nil {
+		monitorError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"email": settings.Email, "client_id": settings.ClientID})
+}
+
+func SaveBalanceMailSettings(c *gin.Context) {
+	var input service.BalanceMailInput
+	if common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 32<<10), &input) != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := service.SaveBalanceMailSettings(c.Request.Context(), input, false); err != nil {
+		monitorError(c, err)
+		return
+	}
+	recordManageAudit(c, "balance_monitor.mail.save", map[string]any{"secret_changed": input.ClientSecret != ""})
+	common.ApiSuccess(c, nil)
+}
+
 func ListBalanceMonitors(c *gin.Context) {
 	rows, err := model.ListBalanceMonitors(c.Request.Context(), 0)
 	if err != nil {
