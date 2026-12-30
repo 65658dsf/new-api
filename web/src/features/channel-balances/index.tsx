@@ -41,17 +41,8 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { useAuthStore } from '@/stores/auth-store'
 
-import {
-  getMailSettings,
-  type MailSettings,
-  mailQueryKey,
-  listMonitors,
-  type Monitor,
-  monitorQueryKey,
-  runMonitor,
-} from './api'
+import { listMonitors, type Monitor, monitorQueryKey, runMonitor } from './api'
 import { AccountDialog } from './components/account-dialog'
-import { MailDialog } from './components/mail-dialog'
 
 export function ChannelBalances() {
   const { t } = useTranslation()
@@ -62,13 +53,6 @@ export function ChannelBalances() {
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
   const [editing, setEditing] = useState<Monitor | null>()
-  const [showMail, setShowMail] = useState(false)
-  const mail = useQuery({
-    queryKey: mailQueryKey,
-    queryFn: getMailSettings,
-    retry: false,
-    refetchInterval: 30000,
-  })
   const accounts = useQuery({
     queryKey: monitorQueryKey,
     queryFn: listMonitors,
@@ -80,20 +64,10 @@ export function ChannelBalances() {
       <SectionPageLayout.Title>{t('Channel balances')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
         {canManage && (
-          <div className='flex flex-wrap gap-2'>
-            <Button
-              variant='outline'
-              disabled={mail.isPending}
-              onClick={() => setShowMail(true)}
-            >
-              <Mail />
-              {t('Email settings')}
-            </Button>
-            <Button onClick={() => setEditing(null)}>
-              <Plus />
-              {t('Add account')}
-            </Button>
-          </div>
+          <Button onClick={() => setEditing(null)}>
+            <Plus />
+            {t('Add account')}
+          </Button>
         )}
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
@@ -102,22 +76,6 @@ export function ChannelBalances() {
             'Checks send one alert at or below the threshold. Alerts reset after recovery.'
           )}
         </p>
-        {mail.isError && (
-          <ErrorState
-            title={t('Operation failed')}
-            onRetry={() => void mail.refetch()}
-          />
-        )}
-        {mail.data && !mail.data.client_id && (
-          <p className='text-warning mb-4 text-sm'>
-            {t(
-              'Set up email once for all accounts. Existing individual settings stay active until then.'
-            )}
-          </p>
-        )}
-        {showMail && canManage && (
-          <MailDialog settings={mail.data} onClose={() => setShowMail(false)} />
-        )}
         {accounts.isPending && <LoadingState />}
         {accounts.isError && (
           <ErrorState onRetry={() => void accounts.refetch()} />
@@ -135,7 +93,6 @@ export function ChannelBalances() {
               <AccountCard
                 key={account.id}
                 account={account}
-                sender={mail.data}
                 checking={account.busy_until * 1000 > accounts.dataUpdatedAt}
                 onEdit={canManage ? () => setEditing(account) : undefined}
               />
@@ -156,11 +113,9 @@ export function ChannelBalances() {
 function AccountCard({
   account,
   checking,
-  sender,
   onEdit,
 }: {
   account: Monitor
-  sender: MailSettings | undefined
   checking: boolean
   onEdit?: (() => void) | undefined
 }) {
@@ -191,27 +146,21 @@ function AccountCard({
         toast.warning(t('Delivery uncertain. Automatic retries paused.'))
       } else if (status === 'USER_QUOTA_MISSING') {
         toast.error(t('Enable user quota queries on the upstream API key.'))
-      } else if (status === 'MAIL_NOT_CONFIGURED') {
-        toast.warning(
-          t(
-            'Set up email once for all accounts. Existing individual settings stay active until then.'
-          )
-        )
       } else toast.error(t('Operation failed'), { description: status })
     },
     onError: (error) => handleServerError(error),
     onSettled: () => client.invalidateQueries({ queryKey: monitorQueryKey }),
   })
-  const { id, balance, threshold, query_error: problem } = account
-  const recipient = sender?.email || account.email
-  const destinationChanged =
-    sender?.client_id &&
-    (sender.client_id !== account.client_id || sender.email !== account.email)
-  const mail = destinationChanged ? '' : account.mail_status
+  const {
+    id,
+    balance,
+    threshold,
+    mail_status: mail,
+    query_error: problem,
+  } = account
   const low = balance !== null && balance <= threshold
   const busy = mutation.isPending || checking
   let lastMail = mail
-  if (mail === 'MAIL_NOT_CONFIGURED') lastMail = t('Not configured')
   if (mail === 'accepted') lastMail = t('Email accepted by provider')
   if (mail === 'unknown') {
     lastMail = t('Delivery uncertain. Automatic retries paused.')
@@ -259,7 +208,7 @@ function AccountCard({
           <dt>{t('Alert threshold')}</dt>
           <dd>{formatCurrencyFromUSD(threshold, currency)}</dd>
           <dt>{t('Admin email')}</dt>
-          <dd>{recipient || t('Not configured')}</dd>
+          <dd>{account.email}</dd>
           <dt>{t('Last check')}</dt>
           <dd>
             {account.checked_at
@@ -309,7 +258,7 @@ function AccountCard({
             <Button
               size='sm'
               variant='outline'
-              disabled={busy || !recipient}
+              disabled={busy}
               onClick={() => mutation.mutate({ id, action: 'test-email' })}
             >
               <Mail />

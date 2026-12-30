@@ -78,8 +78,6 @@ var accessTokenExemptRoutes = []string{
 // accessTokenHelperRoutes are declared through handlePermissionRoute outside
 // channelPermissionRoutes.
 var accessTokenHelperRoutes = map[string]authz.Permission{
-	"GET /api/channel/balance-monitors/mail":         authz.ChannelRead,
-	"POST /api/channel/balance-monitors/mail":        authz.ChannelSensitiveWrite,
 	"GET /api/channel/balance-monitors":              authz.ChannelRead,
 	"POST /api/channel/balance-monitors":             authz.ChannelSensitiveWrite,
 	"POST /api/channel/balance-monitors/:id":         authz.ChannelSensitiveWrite,
@@ -196,7 +194,7 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	t.Setenv("CRYPTO_SECRET", "monitor-fixture")
-	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.ChannelBalanceMonitor{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.ChannelBalanceMonitor{}, &model.CasbinRule{}, &model.AuthzRole{}))
 	common.IsMasterNode = true
 	require.NoError(t, authz.Init(model.DB))
 	engine := gin.New()
@@ -211,9 +209,6 @@ func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 		want           int
 	}{
 		{"guest", 0, authz.ChannelRead, http.MethodGet, "", http.StatusUnauthorized},
-		{"mail-denied", common.RoleAdminUser, authz.ChannelRead, http.MethodPost, "/mail", http.StatusForbidden},
-		{"mail-write", common.RoleRootUser, authz.ChannelSensitiveWrite, http.MethodPost, "/mail", http.StatusOK},
-		{"mail-read", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "/mail", http.StatusOK},
 		{"write", common.RoleRootUser, authz.ChannelSensitiveWrite, http.MethodPost, "", http.StatusOK},
 		{"read", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "", http.StatusOK},
 		{"edit", common.RoleRootUser, authz.ChannelRead, http.MethodPost, "/1", http.StatusForbidden},
@@ -233,15 +228,7 @@ func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 		assert.NotContains(t, body, "app-secret")
 		if tc.want == http.StatusOK {
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
-			if tc.suffix == "/mail" {
-				assert.NotContains(t, body, "client_secret")
-				if tc.method == http.MethodGet {
-					assert.Contains(t, body, `"email":"admin@example.org"`)
-				}
-			} else {
-				assert.Contains(t, body, `"name":"fixture"`, tc.name)
-			}
-			assert.Contains(t, body, `"success":true`)
+			assert.Contains(t, body, `"name":"fixture"`, tc.name)
 		}
 	}
 }

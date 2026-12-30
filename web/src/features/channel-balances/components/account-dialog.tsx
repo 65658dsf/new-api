@@ -58,6 +58,9 @@ export function AccountDialog({
       token: '',
       threshold: account?.threshold ?? 10,
       interval_seconds: account?.interval_seconds ?? 300,
+      email: account?.email ?? '',
+      client_id: account?.client_id ?? '',
+      client_secret: '',
       enabled: account?.enabled ?? true,
     },
   })
@@ -79,6 +82,9 @@ export function AccountDialog({
     ['token', t('Upstream API key'), 'password'],
     ['threshold', t('Alert threshold (USD)'), 'number'],
     ['interval_seconds', t('Check interval (60–86400 seconds)'), 'number'],
+    ['email', t('Admin email'), 'email'],
+    ['client_id', t('Client ID'), 'text'],
+    ['client_secret', t('Client Secret'), 'password'],
   ] as const
   return (
     <Dialog
@@ -114,8 +120,17 @@ export function AccountDialog({
               name={name}
               render={({ field }) => (
                 <FormItem
-                  className={name === 'token' ? 'sm:col-span-2' : undefined}
+                  className={
+                    name === 'token' || name === 'email'
+                      ? 'sm:col-span-2'
+                      : undefined
+                  }
                 >
+                  {name === 'email' && (
+                    <h3 className='mt-1 border-t pt-4 text-sm font-semibold'>
+                      {t('XZNOAuth email alerts (email.send)')}
+                    </h3>
+                  )}
                   <FormLabel>{label}</FormLabel>
                   <FormControl>
                     {type === 'password' ? (

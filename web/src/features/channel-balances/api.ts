@@ -19,11 +19,9 @@ For commercial licensing, please contact support@quantumnous.com
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import type { MailForm, MonitorForm } from './lib/schema'
+import type { MonitorForm } from './lib/schema'
 
-export type Monitor = Omit<MonitorForm, 'token'> & {
-  email: string
-  client_id: string
+export type Monitor = Omit<MonitorForm, 'token' | 'client_secret'> & {
   id: number
   balance: number | null
   checked_at: number
@@ -37,20 +35,6 @@ export type Monitor = Omit<MonitorForm, 'token'> & {
 export type MonitorAction = 'check' | 'test-email' | 'delete'
 const endpoint = '/api/channel/balance-monitors'
 export const monitorQueryKey = ['channel-balances'] as const
-
-export type MailSettings = Omit<MailForm, 'client_secret'>
-export const mailQueryKey = [...monitorQueryKey, 'mail'] as const
-export async function getMailSettings({ signal }: { signal: AbortSignal }) {
-  const response = await api.get<{ success: boolean; data: MailSettings }>(
-    `${endpoint}/mail`,
-    { signal }
-  )
-  return requireServerSuccess(response.data).data
-}
-export async function saveMailSettings(values: MailForm) {
-  const response = await api.post(`${endpoint}/mail`, values)
-  requireServerSuccess(response.data)
-}
 
 export async function listMonitors({ signal }: { signal: AbortSignal }) {
   const response = await api.get<{ success: boolean; data: Monitor[] }>(
