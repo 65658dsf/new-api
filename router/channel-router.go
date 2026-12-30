@@ -44,6 +44,8 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	monitors := channelRoute.Group("/balance-monitors", middleware.DisableCache())
 	handlePermissionRoute(monitors, http.MethodGet, "", authz.ChannelRead, controller.ListBalanceMonitors)
 	handlePermissionRoute(monitors, http.MethodPost, "", authz.ChannelSensitiveWrite, controller.SaveBalanceMonitor)
+	handlePermissionRoute(monitors, http.MethodGet, "/mail", authz.ChannelRead, controller.GetBalanceMailSettings)
+	handlePermissionRoute(monitors, http.MethodPost, "/mail", authz.ChannelSensitiveWrite, controller.SaveBalanceMailSettings)
 	handlePermissionRoute(monitors, http.MethodPost, "/:id", authz.ChannelSensitiveWrite, controller.SaveBalanceMonitor)
 	handlePermissionRoute(monitors, http.MethodPost, "/:id/delete", authz.ChannelSensitiveWrite, controller.DeleteBalanceMonitor)
 	handlePermissionRoute(monitors, http.MethodPost, "/:id/:action", authz.ChannelSensitiveWrite, middleware.UserCriticalRateLimit("balance-monitor"), controller.CheckBalanceMonitor)

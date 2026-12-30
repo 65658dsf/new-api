@@ -21,12 +21,13 @@ import { z } from 'zod'
 
 export function monitorSchema(
   t: TFunction,
-  previous?: { base_url: string; client_id: string }
+  previous?: { base_url: string; provider: string }
 ) {
   const required = t('This field is required')
   const invalid = t('Invalid parameters')
   return z
     .object({
+      provider: z.enum(['newapi', 'sub2api']),
       name: z.string().trim().min(1, required).max(128, invalid),
       base_url: z
         .string()
@@ -41,6 +42,28 @@ export function monitorSchema(
         .int(invalid)
         .min(60, invalid)
         .max(86400, invalid),
+      enabled: z.boolean(),
+    })
+    .superRefine((value, ctx) => {
+      const base = value.base_url.replace(/\/+$/, '')
+      const target =
+        value.provider === 'sub2api' ? base.replace(/\/v1$/, '') : base
+      if (
+        !value.token &&
+        (previous?.base_url !== target || previous.provider !== value.provider)
+      ) {
+        ctx.addIssue({ code: 'custom', path: ['token'], message: required })
+      }
+    })
+}
+
+export type MonitorForm = z.infer<ReturnType<typeof monitorSchema>>
+
+export function mailSchema(t: TFunction, previousID?: string) {
+  const required = t('This field is required')
+  const invalid = t('Invalid parameters')
+  return z
+    .object({
       email: z
         .string()
         .trim()
@@ -48,23 +71,11 @@ export function monitorSchema(
         .max(254, invalid),
       client_id: z.string().trim().min(1, required).max(255, invalid),
       client_secret: z.string().trim().max(4096, invalid),
-      enabled: z.boolean(),
     })
-    .superRefine((value, ctx) => {
-      if (
-        !value.token &&
-        previous?.base_url !== value.base_url.replace(/\/+$/, '')
-      ) {
-        ctx.addIssue({ code: 'custom', path: ['token'], message: required })
-      }
-      if (!value.client_secret && previous?.client_id !== value.client_id) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['client_secret'],
-          message: required,
-        })
-      }
-    })
+    .refine(
+      (value) => !!value.client_secret || previousID === value.client_id,
+      { path: ['client_secret'], message: required }
+    )
 }
 
-export type MonitorForm = z.infer<ReturnType<typeof monitorSchema>>
+export type MailForm = z.infer<ReturnType<typeof mailSchema>>

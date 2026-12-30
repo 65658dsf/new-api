@@ -79,7 +79,32 @@ func monitorRequest(ctx context.Context, method, target string, headers http.Hea
 	return ""
 }
 
-func queryMonitorBalance(ctx context.Context, base, token string) (float64, string) {
+func queryMonitorBalance(ctx context.Context, provider, base, token string) (float64, string) {
+	headers := http.Header{"Authorization": {"Bearer " + token}}
+	if provider == "sub2api" {
+		var usage struct {
+			Balance *float64 `json:"balance"`
+			Valid   *bool    `json:"isValid"`
+			Unit    string   `json:"unit"`
+		}
+		if problem := monitorRequest(ctx, http.MethodGet, base+"/v1/usage", headers, nil, &usage); problem != "" {
+			return 0, "SUB2API_" + problem
+		}
+		if usage.Valid != nil && !*usage.Valid {
+			return 0, "USAGE_DENIED"
+		}
+		// remaining can describe a key quota or a subscription, not the wallet.
+		if usage.Balance == nil {
+			return 0, "SUB2API_WALLET_MISSING"
+		}
+		if usage.Unit != "" && !strings.EqualFold(usage.Unit, "USD") {
+			return 0, "SUB2API_UNSUPPORTED_UNIT"
+		}
+		return *usage.Balance, ""
+	}
+	if provider != "newapi" && provider != "" {
+		return 0, "INVALID_PROVIDER"
+	}
 	var usage struct {
 		Code bool `json:"code"`
 		Data struct {
@@ -88,7 +113,7 @@ func queryMonitorBalance(ctx context.Context, base, token string) (float64, stri
 			} `json:"user_quota"`
 		} `json:"data"`
 	}
-	if problem := monitorRequest(ctx, http.MethodGet, base+"/api/usage/token/", http.Header{"Authorization": {"Bearer " + token}}, nil, &usage); problem != "" {
+	if problem := monitorRequest(ctx, http.MethodGet, base+"/api/usage/token/", headers, nil, &usage); problem != "" {
 		return 0, "USAGE_" + problem
 	}
 	if !usage.Code {

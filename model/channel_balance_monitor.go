@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm/clause"
 )
 
 // ChannelBalanceMonitor never participates in model routing. The encrypted
@@ -12,6 +13,7 @@ import (
 type ChannelBalanceMonitor struct {
 	Id              int      `json:"id" gorm:"primaryKey"`
 	Name            string   `json:"name" gorm:"type:varchar(128)"`
+	Provider        string   `json:"provider" gorm:"type:varchar(24);default:newapi"`
 	BaseURL         string   `json:"base_url" gorm:"type:text"`
 	Email           string   `json:"email" gorm:"type:varchar(254)"`
 	ClientID        string   `json:"client_id" gorm:"type:varchar(255)"`
@@ -32,6 +34,35 @@ type ChannelBalanceMonitor struct {
 }
 
 var ErrMonitorChanged = errors.New("balance monitor changed or is busy")
+
+// Email and ClientID identify the destination of the last alert. Never reuse
+// a frozen message and its idempotency key for a different recipient.
+func (m *ChannelBalanceMonitor) SetMailDestination(email, clientID string) bool {
+	if m.Email == email && m.ClientID == clientID {
+		return false
+	}
+	m.Email, m.ClientID = email, clientID
+	m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
+	return true
+}
+
+// The Secret suffix also excludes this encrypted value from the general
+// settings API. Read the current value directly so all workers see rotations.
+const balanceMailOption = "ChannelBalanceMailSecret"
+
+func BalanceMailCiphertext(ctx context.Context) (string, error) {
+	var row Option
+	err := DB.WithContext(ctx).Where(&Option{Key: balanceMailOption}).Limit(1).Find(&row).Error
+	return row.Value, err
+}
+
+func SaveBalanceMailCiphertext(ctx context.Context, value string, onlyIfMissing bool) error {
+	onConflict := clause.OnConflict{Columns: []clause.Column{{Name: "key"}}, DoNothing: onlyIfMissing}
+	if !onlyIfMissing {
+		onConflict.DoUpdates = clause.AssignmentColumns([]string{"value"})
+	}
+	return DB.WithContext(ctx).Clauses(onConflict).Create(&Option{Key: balanceMailOption, Value: value}).Error
+}
 
 func ListBalanceMonitors(ctx context.Context, dueAt int64) ([]ChannelBalanceMonitor, error) {
 	var rows []ChannelBalanceMonitor

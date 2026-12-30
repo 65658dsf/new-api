@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"math"
-	"net/mail"
 	"net/url"
 	"os"
 	"strings"
@@ -22,12 +21,10 @@ import (
 )
 
 type MonitorInput struct {
+	Provider        string   `json:"provider"`
 	Name            string   `json:"name"`
 	BaseURL         string   `json:"base_url"`
 	Token           string   `json:"token"`
-	Email           string   `json:"email"`
-	ClientID        string   `json:"client_id"`
-	ClientSecret    string   `json:"client_secret"`
 	Threshold       *float64 `json:"threshold"`
 	IntervalSeconds int      `json:"interval_seconds"`
 	Enabled         bool     `json:"enabled"`
@@ -52,6 +49,15 @@ func monitorCipher() (cipher.AEAD, error) {
 	return cipher.NewGCMWithRandomNonce(block)
 }
 
+func monitorCredentialScope(m *model.ChannelBalanceMonitor) []byte {
+	// Preserve the original authenticated data for existing New API accounts.
+	scope := m.BaseURL + "\x00" + m.ClientID
+	if m.Provider != "" && m.Provider != "newapi" {
+		scope += "\x00" + m.Provider
+	}
+	return []byte(scope)
+}
+
 func monitorSecrets(m *model.ChannelBalanceMonitor) (monitorCredentials, error) {
 	var secrets monitorCredentials
 	box, err := monitorCipher()
@@ -62,30 +68,52 @@ func monitorSecrets(m *model.ChannelBalanceMonitor) (monitorCredentials, error) 
 	if err != nil {
 		return secrets, ErrMonitorKey
 	}
-	clear, err := box.Open(nil, nil, data, []byte(m.BaseURL+"\x00"+m.ClientID))
-	if err != nil || common.Unmarshal(clear, &secrets) != nil || secrets.Token == "" || secrets.Secret == "" {
+	clear, err := box.Open(nil, nil, data, monitorCredentialScope(m))
+	if err != nil || common.Unmarshal(clear, &secrets) != nil || secrets.Token == "" {
 		return monitorCredentials{}, ErrMonitorKey
 	}
 	return secrets, nil
 }
 
+func sealMonitorCredentials(m *model.ChannelBalanceMonitor, secrets monitorCredentials) error {
+	box, err := monitorCipher()
+	if err != nil {
+		return err
+	}
+	clear, err := common.Marshal(secrets)
+	if err != nil {
+		return err
+	}
+	m.Credentials = base64.StdEncoding.EncodeToString(box.Seal(nil, nil, clear, monitorCredentialScope(m)))
+	return nil
+}
+
 func SaveBalanceMonitor(ctx context.Context, id int, input MonitorInput) (*model.ChannelBalanceMonitor, error) {
 	base := strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	if input.Provider == "" {
+		input.Provider = "newapi"
+	}
+	if input.Provider != "sub2api" && input.Provider != "newapi" {
+		return nil, ErrMonitorConfig
+	}
+	if input.Provider == "sub2api" {
+		base = strings.TrimSuffix(base, "/v1")
+	}
 	u, err := url.Parse(base)
 	input.Name = strings.TrimSpace(input.Name)
-	input.ClientID = strings.TrimSpace(input.ClientID)
-	input.Email = strings.TrimSpace(input.Email)
-	addr, mailErr := mail.ParseAddress(input.Email)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(base, "?#\\ \t\r\n") || len(base) > 1024 ||
 		input.Name == "" || len(input.Name) > 128 || strings.IndexFunc(input.Name, unicode.IsControl) >= 0 ||
-		mailErr != nil || addr.Address != input.Email || len(input.Email) > 254 || strings.ContainsAny(input.Email, ",;<>") ||
-		input.ClientID == "" || len(input.ClientID) > 255 || strings.IndexFunc(input.ClientID, unicode.IsControl) >= 0 ||
 		input.Threshold == nil || *input.Threshold < 0 || math.IsNaN(*input.Threshold) || math.IsInf(*input.Threshold, 0) ||
-		input.IntervalSeconds < 60 || input.IntervalSeconds > 86400 || len(input.Token) > 4096 || len(input.ClientSecret) > 4096 ||
+		input.IntervalSeconds < 60 || input.IntervalSeconds > 86400 || len(input.Token) > 4096 ||
 		strings.IndexFunc(input.Token, unicode.IsSpace) >= 0 || strings.IndexFunc(input.Token, unicode.IsControl) >= 0 {
 		return nil, ErrMonitorConfig
 	}
 	m := &model.ChannelBalanceMonitor{}
+	sender, err := BalanceMailSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var legacySecret string
 	tokenChanged := input.Token != ""
 	if id != 0 {
 		m, err = model.GetBalanceMonitor(ctx, id)
@@ -96,38 +124,35 @@ func SaveBalanceMonitor(ctx context.Context, id int, input MonitorInput) (*model
 			return nil, model.ErrMonitorChanged
 		}
 		old, err := monitorSecrets(m)
-		if err != nil && (input.Token == "" || input.ClientSecret == "") {
+		if err != nil && input.Token == "" {
 			return nil, err
 		}
 		if err == nil {
 			tokenChanged = tokenChanged && input.Token != old.Token
-			if input.Token == "" && base == m.BaseURL {
+			if input.Token == "" && base == m.BaseURL && input.Provider == m.Provider {
 				input.Token = old.Token
 			}
-			if input.ClientSecret == "" && input.ClientID == m.ClientID {
-				input.ClientSecret = old.Secret
+			if sender.ClientID == "" {
+				legacySecret = old.Secret
 			}
 		}
 	}
-	if input.Token == "" || strings.TrimSpace(input.ClientSecret) == "" {
+	if input.Token == "" {
 		return nil, ErrMonitorConfig
 	}
-	box, err := monitorCipher()
-	if err != nil {
-		return nil, err
-	}
-	clear, err := common.Marshal(monitorCredentials{Token: input.Token, Secret: input.ClientSecret})
-	if err != nil {
-		return nil, err
-	}
-	if base != m.BaseURL || tokenChanged {
+	if base != m.BaseURL || tokenChanged || m.Provider != input.Provider {
 		m.Balance, m.CheckedAt, m.QueryError = nil, 0, ""
 	}
-	if m.Balance == nil || m.Email != input.Email || m.Threshold != *input.Threshold || m.ClientID != input.ClientID {
+	if m.Balance == nil || m.Threshold != *input.Threshold {
 		m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
 	}
-	m.Name, m.BaseURL, m.ClientID, m.Email = input.Name, base, input.ClientID, input.Email
-	m.Credentials = base64.StdEncoding.EncodeToString(box.Seal(nil, nil, clear, []byte(base+"\x00"+input.ClientID)))
+	m.Name, m.BaseURL, m.Provider = input.Name, base, input.Provider
+	if sender.ClientID != "" {
+		m.SetMailDestination(sender.Email, sender.ClientID)
+	}
+	if err = sealMonitorCredentials(m, monitorCredentials{Token: input.Token, Secret: legacySecret}); err != nil {
+		return nil, err
+	}
 	m.Threshold, m.IntervalSeconds, m.Enabled = *input.Threshold, input.IntervalSeconds, input.Enabled
 	m.NextCheck = 0
 	return m, m.Store(ctx)
@@ -139,6 +164,19 @@ func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, test
 		return "", model.ErrMonitorChanged
 	}
 	secrets, err := monitorSecrets(m)
+	if err == nil {
+		var sender BalanceMailInput
+		sender, err = BalanceMailSettings(ctx)
+		if err == nil && sender.ClientID != "" {
+			changed := m.SetMailDestination(sender.Email, sender.ClientID)
+			if changed || secrets.Secret != "" {
+				if err := sealMonitorCredentials(m, monitorCredentials{Token: secrets.Token}); err != nil {
+					return "", err
+				}
+			}
+			secrets.Secret = sender.ClientSecret
+		}
+	}
 	if err != nil {
 		if !testMail {
 			m.QueryError, m.CheckedAt = "CREDENTIALS_UNAVAILABLE", now
@@ -158,9 +196,13 @@ func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, test
 	defer cancel()
 	var status string
 	if testMail {
-		status = sendMonitorMail(run, m, secrets.Secret, common.GetUUID(), i18n.Translate("", i18n.MsgBalanceTestSubject), i18n.Translate("", i18n.MsgBalanceTestBody, map[string]any{"Name": m.Name}))
+		if secrets.Secret == "" {
+			status = "MAIL_NOT_CONFIGURED"
+		} else {
+			status = sendMonitorMail(run, m, secrets.Secret, common.GetUUID(), i18n.Translate("", i18n.MsgBalanceTestSubject), i18n.Translate("", i18n.MsgBalanceTestBody, map[string]any{"Name": m.Name}))
+		}
 	} else {
-		amount, problem := queryMonitorBalance(run, m.BaseURL, secrets.Token)
+		amount, problem := queryMonitorBalance(run, m.Provider, m.BaseURL, secrets.Token)
 		m.CheckedAt, m.QueryError = time.Now().Unix(), problem
 		status = problem
 		if problem == "" {
@@ -169,6 +211,9 @@ func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, test
 			case amount > m.Threshold:
 				m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
 				status = "normal"
+			case secrets.Secret == "":
+				status = "MAIL_NOT_CONFIGURED"
+				m.MailStatus, m.MailAt = status, 0
 			case m.MailStatus == "accepted" || m.MailStatus == "unknown":
 				status = "suppressed"
 			default:
@@ -200,6 +245,9 @@ func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, test
 func StartBalanceMonitors() {
 	if !common.IsMasterNode {
 		return
+	}
+	if err := importBalanceMailSettings(context.Background()); err != nil {
+		common.SysError(common.LogText("Balance monitor mail settings import failed"))
 	}
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)

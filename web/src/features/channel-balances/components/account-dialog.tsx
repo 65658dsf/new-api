@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -34,6 +34,8 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Switch } from '@/components/ui/switch'
 import { markServerErrorHandled } from '@/lib/handle-server-error'
 import { getServerErrorMessage } from '@/lib/server-error-message'
@@ -53,18 +55,18 @@ export function AccountDialog({
   const form = useForm<MonitorForm>({
     resolver: zodResolver(monitorSchema(t, account)),
     defaultValues: {
+      provider: account?.provider ?? 'newapi',
       name: account?.name ?? '',
       base_url: account?.base_url ?? '',
       token: '',
       threshold: account?.threshold ?? 10,
       interval_seconds: account?.interval_seconds ?? 300,
-      email: account?.email ?? '',
-      client_id: account?.client_id ?? '',
-      client_secret: '',
       enabled: account?.enabled ?? true,
     },
   })
   const { isSubmitting, errors } = form.formState
+  const provider = useWatch({ control: form.control, name: 'provider' })
+  const sub2 = provider === 'sub2api'
   async function onSubmit(values: MonitorForm) {
     try {
       await saveMonitor(values, account?.id)
@@ -79,12 +81,9 @@ export function AccountDialog({
   const fields = [
     ['name', t('Name'), 'text'],
     ['base_url', t('API Base URL'), 'url'],
-    ['token', t('Upstream API key'), 'password'],
+    ['token', sub2 ? t('Sub2API key') : t('Upstream API key'), 'password'],
     ['threshold', t('Alert threshold (USD)'), 'number'],
     ['interval_seconds', t('Check interval (60–86400 seconds)'), 'number'],
-    ['email', t('Admin email'), 'email'],
-    ['client_id', t('Client ID'), 'text'],
-    ['client_secret', t('Client Secret'), 'password'],
   ] as const
   return (
     <Dialog
@@ -93,7 +92,11 @@ export function AccountDialog({
         if (!open && !isSubmitting) onClose()
       }}
       title={account ? t('Edit account') : t('Add account')}
-      description={t('Enable user quota queries on the upstream API key.')}
+      description={
+        sub2
+          ? t('Enter the site URL and a wallet API key without a quota limit.')
+          : t('Enable user quota queries on the upstream API key.')
+      }
       contentClassName='sm:max-w-2xl'
       footer={
         <>
@@ -113,6 +116,38 @@ export function AccountDialog({
           className='grid gap-4 sm:grid-cols-2'
           onSubmit={form.handleSubmit(onSubmit)}
         >
+          <FormField
+            control={form.control}
+            name='provider'
+            render={({ field }) => (
+              <FormItem className='sm:col-span-2'>
+                <FormLabel>{t('Platform')}</FormLabel>
+                <FormControl>
+                  <RadioGroup
+                    aria-label={t('Platform')}
+                    className='flex gap-6'
+                    value={field.value}
+                    onValueChange={(v) => {
+                      field.onChange(v)
+                      form.setValue('token', '')
+                    }}
+                  >
+                    {(['newapi', 'sub2api'] as const).map((value) => (
+                      <div key={value} className='flex items-center gap-2'>
+                        <RadioGroupItem id={`balance-${value}`} value={value} />
+                        <Label
+                          htmlFor={`balance-${value}`}
+                          className='cursor-pointer'
+                        >
+                          {value === 'newapi' ? t('New API') : 'Sub2API'}
+                        </Label>
+                      </div>
+                    ))}
+                  </RadioGroup>
+                </FormControl>
+              </FormItem>
+            )}
+          />
           {fields.map(([name, label, type]) => (
             <FormField
               control={form.control}
@@ -120,17 +155,8 @@ export function AccountDialog({
               name={name}
               render={({ field }) => (
                 <FormItem
-                  className={
-                    name === 'token' || name === 'email'
-                      ? 'sm:col-span-2'
-                      : undefined
-                  }
+                  className={name === 'token' ? 'sm:col-span-2' : undefined}
                 >
-                  {name === 'email' && (
-                    <h3 className='mt-1 border-t pt-4 text-sm font-semibold'>
-                      {t('XZNOAuth email alerts (email.send)')}
-                    </h3>
-                  )}
                   <FormLabel>{label}</FormLabel>
                   <FormControl>
                     {type === 'password' ? (
@@ -138,7 +164,7 @@ export function AccountDialog({
                         {...field}
                         autoComplete='new-password'
                         placeholder={
-                          account
+                          account?.provider === provider
                             ? t('Leave blank to keep the current value')
                             : undefined
                         }
