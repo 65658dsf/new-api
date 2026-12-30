@@ -27,6 +27,7 @@ import {
   ReceiptText,
   RotateCw,
   TrendingUp,
+  Wallet,
 } from 'lucide-react'
 import { useMemo, useState, type ElementType } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -113,6 +114,7 @@ function DimensionTable(props: {
   rows: FinancialDimensionRow[]
   dimension: Dimension
   loading: boolean
+  showCompensation: boolean
 }) {
   const { t } = useTranslation()
   if (props.loading) {
@@ -135,6 +137,9 @@ function DimensionTable(props: {
           </TableHead>
           <TableHead className='text-right'>{t('Sales')}</TableHead>
           <TableHead className='text-right'>{t('Cost')}</TableHead>
+          {props.showCompensation && (
+            <TableHead className='text-right'>{t('Compensation')}</TableHead>
+          )}
           <TableHead className='text-right'>{t('Profit')}</TableHead>
           <TableHead className='text-right'>{t('Requests')}</TableHead>
           <TableHead className='text-right'>{t('Coverage')}</TableHead>
@@ -159,6 +164,11 @@ function DimensionTable(props: {
               <TableCell className='text-right'>
                 {formatBillingCurrencyFromUSD(row.cost_usd)}
               </TableCell>
+              {props.showCompensation && (
+                <TableCell className='text-right'>
+                  {formatBillingCurrencyFromUSD(row.compensation_usd ?? 0)}
+                </TableCell>
+              )}
               <TableCell
                 className={cn(
                   'text-right font-medium',
@@ -236,6 +246,8 @@ export function CostProfitDashboard() {
 
   const report = reportQuery.data as ChannelFinancialReport | null | undefined
   const summary = report?.summary
+  const compensation = summary?.compensation_usd ?? 0
+  const showCompensation = compensation > 0
   const totalCoverageEvents =
     (summary?.covered_count ?? 0) + (summary?.uncovered_count ?? 0)
   const coverage =
@@ -256,6 +268,15 @@ export function CostProfitDashboard() {
         metric: t('Profit'),
         value: point.profit_usd,
       },
+      ...(showCompensation
+        ? [
+            {
+              date: point.date.slice(5),
+              metric: t('Compensation'),
+              value: point.compensation_usd ?? 0,
+            },
+          ]
+        : []),
     ])
     return {
       type: 'line' as const,
@@ -263,9 +284,9 @@ export function CostProfitDashboard() {
       xField: 'date',
       yField: 'value',
       seriesField: 'metric',
-      color: ['#2563eb', '#dc2626', '#059669'],
+      color: ['#2563eb', '#dc2626', '#059669', '#d97706'],
       smooth: true,
-      point: { visible: false },
+      point: { visible: report?.trend.length === 1 },
       line: { style: { lineWidth: 2 } },
       axes: [
         {
@@ -284,7 +305,7 @@ export function CostProfitDashboard() {
       ],
       legends: { visible: true, orient: 'top', position: 'start' },
     }
-  }, [report?.trend, t])
+  }, [report?.trend, showCompensation, t])
 
   const setPresetRange = (next: Preset) => {
     setPreset(next)
@@ -403,7 +424,14 @@ export function CostProfitDashboard() {
       ) : null}
 
       <div className='overflow-hidden rounded-lg border'>
-        <div className='grid sm:grid-cols-2 xl:grid-cols-5'>
+        <div
+          className={cn(
+            'grid sm:grid-cols-2',
+            showCompensation
+              ? 'md:grid-cols-3 xl:grid-cols-6'
+              : 'xl:grid-cols-5'
+          )}
+        >
           <StatBlock
             title={t('Sales')}
             value={
@@ -424,10 +452,22 @@ export function CostProfitDashboard() {
             note={t('Model base cost multiplied by channel rate')}
             icon={Landmark}
           />
+          {showCompensation && (
+            <StatBlock
+              title={t('Compensation')}
+              value={formatBillingCurrencyFromUSD(compensation)}
+              note={t('Credits issued as compensation')}
+              icon={Wallet}
+            />
+          )}
           <StatBlock
             title={t('Profit')}
             value={loading ? '...' : formatBillingCurrencyFromUSD(profit)}
-            note={t('Sales minus channel cost')}
+            note={
+              showCompensation
+                ? t('Sales minus cost and compensation')
+                : t('Revenue minus channel cost')
+            }
             icon={TrendingUp}
             tone={revenueTone(profit)}
           />
@@ -443,6 +483,7 @@ export function CostProfitDashboard() {
             }
             note={t('Profit as a share of net revenue')}
             icon={Percent}
+            tone={(summary?.profit_margin ?? 0) < 0 ? 'negative' : undefined}
           />
           <StatBlock
             title={t('Requests')}
@@ -481,7 +522,9 @@ export function CostProfitDashboard() {
         <div className='border-b px-4 py-3'>
           <div className='text-sm font-semibold'>{t('Financial Trend')}</div>
           <div className='text-muted-foreground mt-0.5 text-xs'>
-            {t('Daily revenue, cost, and profit in the selected range')}
+            {showCompensation
+              ? t('Daily sales, cost, compensation and profit')
+              : t('Daily revenue, cost, and profit in the selected range')}
           </div>
         </div>
         <div className='h-80 p-3'>{trendContent}</div>
@@ -494,7 +537,9 @@ export function CostProfitDashboard() {
               {t('Financial Breakdown')}
             </div>
             <div className='text-muted-foreground mt-0.5 text-xs'>
-              {t('Compare revenue, cost, profit, and coverage')}
+              {showCompensation
+                ? t('Compare sales, cost, compensation, profit and coverage')
+                : t('Compare revenue, cost, profit, and coverage')}
             </div>
           </div>
           <ToggleGroup
@@ -521,6 +566,7 @@ export function CostProfitDashboard() {
         </div>
         <DimensionTable
           dimension={dimension}
+          showCompensation={showCompensation}
           rows={
             dimension === 'channel'
               ? (report?.by_channel ?? [])

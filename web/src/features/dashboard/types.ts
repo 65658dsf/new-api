@@ -53,6 +53,7 @@ export interface FlowQuotaDataItem {
 export interface FinancialSummary {
   revenue_usd: number
   cost_usd: number
+  compensation_usd?: number
   profit_usd: number
   profit_margin: number
   request_count: number
@@ -66,6 +67,7 @@ export interface FinancialTrendPoint {
   date: string
   revenue_usd: number
   cost_usd: number
+  compensation_usd?: number
   profit_usd: number
   request_count: number
 }
@@ -76,6 +78,7 @@ export interface FinancialDimensionRow {
   model_name?: string
   revenue_usd: number
   cost_usd: number
+  compensation_usd?: number
   profit_usd: number
   request_count: number
   covered_count: number

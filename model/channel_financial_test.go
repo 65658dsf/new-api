@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -35,6 +36,60 @@ func TestBuildChannelFinancialReport(t *testing.T) {
 	assert.Equal(t, int64(2), report.Trend[1].RequestCount)
 	assert.Equal(t, "east", report.ByChannel[0].Name)
 	assert.Equal(t, "gpt-a", report.ByModel[0].ModelName)
+}
+
+func TestBuildChannelFinancialReportDeductsCompensationOnlyFromProfit(t *testing.T) {
+	day := time.Date(2026, 1, 4, 12, 0, 0, 0, time.Local).Unix()
+	nextDay := day + 86400
+	rows := []*ChannelFinancialRecord{
+		{CreatedAt: day, EventType: FinancialEventConsume, ChannelId: 1, ModelName: "image", RevenueUSD: 10, ChannelCostUSD: 8, Covered: true},
+		{CreatedAt: day, EventType: FinancialEventRefund, ChannelId: 1, ModelName: "image", RevenueUSD: -1, Covered: true},
+		{CreatedAt: nextDay, EventType: "compensation", ChannelId: 1, ModelName: "image", Quota: 750, QuotaPerUnit: 250, Covered: true},
+		{CreatedAt: nextDay, EventType: FinancialEventConsume, ChannelId: 2, ModelName: "text", RevenueUSD: 1, ChannelCostUSD: 0.5, Covered: true},
+	}
+
+	report := BuildChannelFinancialReport(rows, day, nextDay)
+	assert.Equal(t, -1.5, report.Summary.ProfitUSD)
+	assert.Equal(t, 3.0, report.Summary.CompensationUSD)
+	assert.Equal(t, -0.15, report.Summary.ProfitMargin)
+	assert.Equal(t, 10.0, report.Summary.RevenueUSD)
+	assert.Equal(t, 8.5, report.Summary.CostUSD)
+	assert.Equal(t, int64(2), report.Summary.RequestCount)
+	assert.Equal(t, int64(3), report.Summary.CoveredCount)
+	assert.Equal(t, int64(3), report.Summary.ExactCount)
+	require.Len(t, report.Trend, 2)
+	assert.Equal(t, 1.0, report.Trend[0].ProfitUSD)
+	assert.Equal(t, -2.5, report.Trend[1].ProfitUSD)
+	assert.Zero(t, report.Trend[0].CompensationUSD)
+	assert.Equal(t, 3.0, report.Trend[1].CompensationUSD)
+	assert.Equal(t, int64(1), report.Trend[1].RequestCount)
+	for _, breakdown := range [][]FinancialDimensionRow{report.ByChannel, report.ByModel} {
+		require.Len(t, breakdown, 2)
+		assert.Equal(t, -2.0, breakdown[0].ProfitUSD)
+		assert.Equal(t, 3.0, breakdown[0].CompensationUSD)
+		assert.Zero(t, breakdown[1].CompensationUSD)
+		assert.Equal(t, int64(1), breakdown[0].RequestCount)
+		assert.Equal(t, int64(2), breakdown[0].CoveredCount)
+		assert.Equal(t, 0.5, breakdown[1].ProfitUSD)
+	}
+}
+
+func TestFinancialReportCompensationWithoutSales(t *testing.T) {
+	rows := []*ChannelFinancialRecord{
+		{EventType: FinancialEventCompensation, RequestId: "credit", ReferenceId: "sale-a", Quota: 210, QuotaPerUnit: 100},
+		{EventType: FinancialEventCompensation, RequestId: "credit", ReferenceId: "sale-b", Quota: 90, QuotaPerUnit: 100},
+		{EventType: FinancialEventCompensation, Quota: 200},
+		{EventType: FinancialEventCompensation, Quota: -300, QuotaPerUnit: 100},
+		{EventType: FinancialEventCompensation, Quota: 1, QuotaPerUnit: math.NaN()},
+	}
+	report := BuildChannelFinancialReport(rows, 0, 1)
+	assert.Equal(t, 3.0, report.Summary.CompensationUSD)
+	assert.Equal(t, -3.0, report.Summary.ProfitUSD)
+	assert.Zero(t, report.Summary.ProfitMargin)
+	assert.Zero(t, report.Summary.RequestCount)
+	assert.Zero(t, report.Summary.UncoveredCount)
+	require.Len(t, report.ByChannel, 1)
+	assert.Zero(t, report.ByChannel[0].UncoveredCount)
 }
 
 func TestChannelFinancialLaunchOptionConditionIsMySQLSafe(t *testing.T) {

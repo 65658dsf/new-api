@@ -105,39 +105,45 @@ func (r *ChannelFinancialRecord) BeforeCreate(tx *gorm.DB) error {
 const (
 	FinancialEventConsume = "consume"
 	FinancialEventRefund  = "refund"
+	// A compensation allocation links one issued credit (request_id) to
+	// one original sale (reference_id). Its quota is an expense, not a sale.
+	FinancialEventCompensation = "compensation"
 )
 
 type FinancialSummary struct {
-	RevenueUSD     float64 `json:"revenue_usd"`
-	CostUSD        float64 `json:"cost_usd"`
-	ProfitUSD      float64 `json:"profit_usd"`
-	ProfitMargin   float64 `json:"profit_margin"`
-	RequestCount   int64   `json:"request_count"`
-	CoveredCount   int64   `json:"covered_count"`
-	ExactCount     int64   `json:"exact_count"`
-	EstimatedCount int64   `json:"estimated_count"`
-	UncoveredCount int64   `json:"uncovered_count"`
+	RevenueUSD      float64 `json:"revenue_usd"`
+	CostUSD         float64 `json:"cost_usd"`
+	CompensationUSD float64 `json:"compensation_usd"`
+	ProfitUSD       float64 `json:"profit_usd"`
+	ProfitMargin    float64 `json:"profit_margin"`
+	RequestCount    int64   `json:"request_count"`
+	CoveredCount    int64   `json:"covered_count"`
+	ExactCount      int64   `json:"exact_count"`
+	EstimatedCount  int64   `json:"estimated_count"`
+	UncoveredCount  int64   `json:"uncovered_count"`
 }
 
 type FinancialTrendPoint struct {
-	Date         string  `json:"date"`
-	RevenueUSD   float64 `json:"revenue_usd"`
-	CostUSD      float64 `json:"cost_usd"`
-	ProfitUSD    float64 `json:"profit_usd"`
-	RequestCount int64   `json:"request_count"`
+	Date            string  `json:"date"`
+	RevenueUSD      float64 `json:"revenue_usd"`
+	CostUSD         float64 `json:"cost_usd"`
+	CompensationUSD float64 `json:"compensation_usd"`
+	ProfitUSD       float64 `json:"profit_usd"`
+	RequestCount    int64   `json:"request_count"`
 }
 
 type FinancialDimensionRow struct {
-	Id             int     `json:"id,omitempty"`
-	Name           string  `json:"name"`
-	ModelName      string  `json:"model_name,omitempty"`
-	RevenueUSD     float64 `json:"revenue_usd"`
-	CostUSD        float64 `json:"cost_usd"`
-	ProfitUSD      float64 `json:"profit_usd"`
-	RequestCount   int64   `json:"request_count"`
-	CoveredCount   int64   `json:"covered_count"`
-	EstimatedCount int64   `json:"estimated_count"`
-	UncoveredCount int64   `json:"uncovered_count"`
+	Id              int     `json:"id,omitempty"`
+	Name            string  `json:"name"`
+	ModelName       string  `json:"model_name,omitempty"`
+	RevenueUSD      float64 `json:"revenue_usd"`
+	CostUSD         float64 `json:"cost_usd"`
+	CompensationUSD float64 `json:"compensation_usd"`
+	ProfitUSD       float64 `json:"profit_usd"`
+	RequestCount    int64   `json:"request_count"`
+	CoveredCount    int64   `json:"covered_count"`
+	EstimatedCount  int64   `json:"estimated_count"`
+	UncoveredCount  int64   `json:"uncovered_count"`
 }
 
 type ChannelFinancialReport struct {
@@ -402,6 +408,43 @@ func BuildChannelFinancialReport(rows []*ChannelFinancialRecord, start, end int6
 		if row == nil {
 			continue
 		}
+		var compensation float64
+		if row.EventType == FinancialEventCompensation {
+			if row.Quota <= 0 || row.QuotaPerUnit <= 0 || !isFiniteNonNegative(row.QuotaPerUnit) {
+				continue
+			}
+			compensation = float64(row.Quota) / row.QuotaPerUnit
+			if !isFiniteNonNegative(compensation) {
+				continue
+			}
+		}
+
+		date := time.Unix(row.CreatedAt, 0).Local().Format("2006-01-02")
+		point := trend[date]
+		if point == nil {
+			point = &FinancialTrendPoint{Date: date}
+			trend[date] = point
+		}
+		channel := channels[row.ChannelId]
+		if channel == nil {
+			channel = &FinancialDimensionRow{Id: row.ChannelId, Name: row.ChannelName}
+			channels[row.ChannelId] = channel
+		}
+		modelRow := models[row.ModelName]
+		if modelRow == nil {
+			modelRow = &FinancialDimensionRow{Name: row.ModelName, ModelName: row.ModelName}
+			models[row.ModelName] = modelRow
+		}
+		// Only explicitly allocated credits reduce profit. Exclude them from
+		// sales, upstream costs, request counts and coverage statistics.
+		if row.EventType == FinancialEventCompensation {
+			report.Summary.CompensationUSD += compensation
+			point.CompensationUSD += compensation
+			channel.CompensationUSD += compensation
+			modelRow.CompensationUSD += compensation
+			continue
+		}
+
 		normalized := *row
 		if math.IsNaN(normalized.RevenueUSD) || math.IsInf(normalized.RevenueUSD, 0) {
 			normalized.RevenueUSD = 0
@@ -411,44 +454,26 @@ func BuildChannelFinancialReport(rows []*ChannelFinancialRecord, start, end int6
 			normalized.ChannelCostUSD = 0
 			normalized.Covered = false
 		}
-		row = &normalized
-		addFinancialSummary(&report.Summary, row)
-
-		date := time.Unix(row.CreatedAt, 0).Local().Format("2006-01-02")
-		point := trend[date]
-		if point == nil {
-			point = &FinancialTrendPoint{Date: date}
-			trend[date] = point
-		}
-		point.RevenueUSD += row.RevenueUSD
-		point.CostUSD += row.ChannelCostUSD
-		point.ProfitUSD = point.RevenueUSD - point.CostUSD
+		addFinancialSummary(&report.Summary, &normalized)
+		addFinancialDimension(channel, &normalized)
+		addFinancialDimension(modelRow, &normalized)
+		point.RevenueUSD += normalized.RevenueUSD
+		point.CostUSD += normalized.ChannelCostUSD
 		if row.EventType == FinancialEventConsume {
 			point.RequestCount++
 		}
-
-		channel := channels[row.ChannelId]
-		if channel == nil {
-			channel = &FinancialDimensionRow{Id: row.ChannelId, Name: row.ChannelName}
-			channels[row.ChannelId] = channel
-		}
-		addFinancialDimension(channel, row)
-
-		modelRow := models[row.ModelName]
-		if modelRow == nil {
-			modelRow = &FinancialDimensionRow{Name: row.ModelName, ModelName: row.ModelName}
-			models[row.ModelName] = modelRow
-		}
-		addFinancialDimension(modelRow, row)
 	}
 	finalizeFinancialSummary(&report.Summary)
 	for _, point := range trend {
+		point.ProfitUSD = point.RevenueUSD - point.CostUSD - point.CompensationUSD
 		report.Trend = append(report.Trend, *point)
 	}
 	for _, row := range channels {
+		row.ProfitUSD = row.RevenueUSD - row.CostUSD - row.CompensationUSD
 		report.ByChannel = append(report.ByChannel, *row)
 	}
 	for _, row := range models {
+		row.ProfitUSD = row.RevenueUSD - row.CostUSD - row.CompensationUSD
 		report.ByModel = append(report.ByModel, *row)
 	}
 	sort.Slice(report.Trend, func(i, j int) bool { return report.Trend[i].Date < report.Trend[j].Date })
@@ -489,7 +514,7 @@ func addFinancialSummary(summary *FinancialSummary, row *ChannelFinancialRecord)
 }
 
 func finalizeFinancialSummary(summary *FinancialSummary) {
-	summary.ProfitUSD = summary.RevenueUSD - summary.CostUSD
+	summary.ProfitUSD = summary.RevenueUSD - summary.CostUSD - summary.CompensationUSD
 	if summary.RevenueUSD != 0 {
 		summary.ProfitMargin = summary.ProfitUSD / summary.RevenueUSD
 	}
@@ -498,7 +523,6 @@ func finalizeFinancialSummary(summary *FinancialSummary) {
 func addFinancialDimension(dimension *FinancialDimensionRow, row *ChannelFinancialRecord) {
 	dimension.RevenueUSD += row.RevenueUSD
 	dimension.CostUSD += row.ChannelCostUSD
-	dimension.ProfitUSD = dimension.RevenueUSD - dimension.CostUSD
 	if row.EventType == FinancialEventConsume {
 		dimension.RequestCount++
 	}
