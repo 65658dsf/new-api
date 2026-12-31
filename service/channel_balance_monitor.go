@@ -21,18 +21,21 @@ import (
 )
 
 type MonitorInput struct {
-	Provider        string   `json:"provider"`
-	Name            string   `json:"name"`
-	BaseURL         string   `json:"base_url"`
-	Token           string   `json:"token"`
-	Threshold       *float64 `json:"threshold"`
-	IntervalSeconds int      `json:"interval_seconds"`
-	Enabled         bool     `json:"enabled"`
+	DisallowBindings bool     `json:"-"`
+	ChannelIDs       []int    `json:"channel_ids"`
+	Provider         string   `json:"provider"`
+	Name             string   `json:"name"`
+	BaseURL          string   `json:"base_url"`
+	Token            string   `json:"token"`
+	Threshold        *float64 `json:"threshold"`
+	IntervalSeconds  int      `json:"interval_seconds"`
+	Enabled          bool     `json:"enabled"`
 }
 
 type monitorCredentials struct{ Token, Secret string }
 
 var ErrMonitorConfig = errors.New("invalid balance monitor configuration")
+var ErrMonitorOperate = errors.New("channel operation permission required")
 var ErrMonitorKey = errors.New("balance monitor encryption key unavailable")
 
 // Only a persistent installation key can protect credentials across restarts.
@@ -137,6 +140,9 @@ func SaveBalanceMonitor(ctx context.Context, id int, input MonitorInput) (*model
 			}
 		}
 	}
+	if input.DisallowBindings && (len(input.ChannelIDs) > 0 || len(m.ChannelIDs) > 0) {
+		return nil, ErrMonitorOperate
+	}
 	if input.Token == "" {
 		return nil, ErrMonitorConfig
 	}
@@ -155,7 +161,7 @@ func SaveBalanceMonitor(ctx context.Context, id int, input MonitorInput) (*model
 	}
 	m.Threshold, m.IntervalSeconds, m.Enabled = *input.Threshold, input.IntervalSeconds, input.Enabled
 	m.NextCheck = 0
-	return m, m.Store(ctx)
+	return m, m.SaveBindings(ctx, input.ChannelIDs)
 }
 
 func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, testMail bool) (string, error) {
@@ -207,10 +213,21 @@ func RunBalanceMonitor(ctx context.Context, m *model.ChannelBalanceMonitor, test
 		status = problem
 		if problem == "" {
 			m.Balance = &amount
+			changed, routeErr := m.ReconcileBalanceChannels(run)
+			if len(changed) > 0 && amount < m.Threshold {
+				CloseActiveWebSocketsForChannels(changed, ChannelDisabledCloseReason)
+			}
 			switch {
+			case routeErr != nil:
+				m.QueryError, status = "CHANNEL_UPDATE_FAILED", "CHANNEL_UPDATE_FAILED"
+				common.SysError(common.LogText("Balance monitor check failed for account %d", m.Id))
 			case amount > m.Threshold:
 				m.AlertKey, m.AlertText, m.MailStatus, m.MailAt = "", "", "", 0
 				status = "normal"
+			case len(m.ChannelIDs) > 0 && amount == m.Threshold:
+				status = "normal"
+			case len(m.ChannelIDs) > 0 && len(m.ProtectedIDs) == 0 && len(m.DisabledIDs) > 0:
+				status = "channels_disabled"
 			case secrets.Secret == "":
 				status = "MAIL_NOT_CONFIGURED"
 				m.MailStatus, m.MailAt = status, 0

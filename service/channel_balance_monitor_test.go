@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,8 +21,10 @@ import (
 func TestBalanceMonitor(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	db := useProviderPluginDatabase(t)
-	require.NoError(t, db.AutoMigrate(&model.ChannelBalanceMonitor{}, &model.Option{}))
-	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.ChannelBalanceMonitor{}, &model.Option{})) })
+	require.NoError(t, db.AutoMigrate(&model.ChannelBalanceMonitor{}, &model.Option{}, &model.SystemTask{}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Migrator().DropTable(&model.ChannelBalanceMonitor{}, &model.Option{}, &model.SystemTask{}))
+	})
 	t.Setenv("CRYPTO_SECRET", "monitor-test-key")
 	ctx := t.Context()
 	threshold := 5000.0
@@ -186,6 +189,7 @@ func TestBalanceMonitor(t *testing.T) {
 	due, err := model.ListBalanceMonitors(ctx, time.Now().Unix())
 	require.NoError(t, err)
 	assert.Empty(t, due)
+	validGrant := grant
 	for _, invalid := range []string{
 		`{"access_token":"temporary","expires_in":0,"token_type":"Bearer","scope":"email.send"}`,
 		`{"access_token":"temporary","expires_in":3600,"token_type":"Bearer","scope":"client"}`,
@@ -193,7 +197,77 @@ func TestBalanceMonitor(t *testing.T) {
 		grant = invalid
 		check(true, "OAUTH_INVALID_GRANT")
 	}
+	grant = validGrant
 	require.Len(t, messages, 7)
+	for _, channel := range []model.Channel{
+		{Id: 1, Group: "default", Models: "a", OtherInfo: `{"other":"preserved"}`},
+		{Id: 2, Group: "default", Models: "a"},
+		{Id: 3, Group: "default,pro", Models: "a,b"},
+		{Id: 4, Group: "default,pro", Models: "a,b", Status: common.ChannelStatusManuallyDisabled},
+		{Id: 5, Group: "default", Models: "b"},
+		{Id: 6, Group: "pro", Models: "a"},
+	} {
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, channel.AddAbilities(db))
+	}
+	for _, ids := range [][]int{{0}, {1, 1}, {8}} {
+		input.ChannelIDs = ids
+		_, err = SaveBalanceMonitor(ctx, account.Id, input)
+		require.ErrorIs(t, err, model.ErrMonitorBinding)
+	}
+	input.ChannelIDs = []int{2, 1}
+	account, err = SaveBalanceMonitor(ctx, account.Id, input)
+	require.NoError(t, err)
+	_, err = SaveBalanceMonitor(ctx, 0, input)
+	require.ErrorIs(t, err, model.ErrMonitorBinding)
+	check(true, "accepted")
+	usage = `{"isValid":true,"balance":100}`
+	check(false, "normal")
+	usage = `{"isValid":false,"balance":0}`
+	check(false, "USAGE_DENIED")
+	var active []int
+	require.NoError(t, db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Order("id").Pluck("id", &active).Error)
+	assert.Equal(t, []int{1, 2, 3, 5, 6}, active)
+	usage = `{"isValid":true,"balance":0}`
+	check(false, "channels_disabled")
+	check(false, "channels_disabled")
+	require.Len(t, messages, 8, "only the explicit test message should be sent")
+	input.ChannelIDs = []int{1, 2, 3, 4}
+	_, err = SaveBalanceMonitor(ctx, account.Id, input)
+	require.NoError(t, err)
+	check(false, "accepted")
+	check(false, "suppressed")
+	require.Len(t, messages, 9)
+	assert.Contains(t, messages[8], "#3")
+	saved, err := model.GetBalanceMonitor(ctx, account.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 2}, saved.DisabledIDs)
+	assert.Equal(t, []int{3}, saved.ProtectedIDs, "only channel 3 can route pro/b")
+	require.True(t, model.UpdateChannelStatus(2, "", common.ChannelStatusManuallyDisabled, "manual operation"))
+	usage = `{"isValid":true,"balance":101}`
+	check(false, "normal")
+	require.NoError(t, db.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Order("id").Pluck("id", &active).Error)
+	assert.Equal(t, []int{1, 3, 5, 6}, active)
+	require.NoError(t, db.Model(&model.Ability{}).Where("enabled = ?", true).Distinct("channel_id").Order("channel_id").Pluck("channel_id", &active).Error)
+	assert.Equal(t, []int{1, 3, 5, 6}, active)
+	var restored model.Channel
+	require.NoError(t, db.First(&restored, 1).Error)
+	assert.Equal(t, "preserved", restored.GetOtherInfo()["other"])
+	input.ChannelIDs = []int{1}
+	_, err = SaveBalanceMonitor(ctx, account.Id, input)
+	require.NoError(t, err)
+	usage = `{"isValid":true,"balance":0}`
+	check(false, "channels_disabled")
+	input.ChannelIDs = []int{}
+	_, err = SaveBalanceMonitor(ctx, account.Id, input)
+	require.NoError(t, err)
+	input.ChannelIDs = []int{1}
+	_, err = SaveBalanceMonitor(ctx, account.Id, input)
+	require.NoError(t, err)
+	usage = `{"isValid":true,"balance":101}`
+	check(false, "normal")
+	require.NoError(t, db.First(&restored, 1).Error)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, restored.Status, "a new binding must not inherit a previous hold")
 	t.Setenv("CRYPTO_SECRET", "")
 	t.Setenv("SESSION_SECRET", "")
 	account, err = model.GetBalanceMonitor(ctx, account.Id)
@@ -205,6 +279,40 @@ func TestBalanceMonitor(t *testing.T) {
 	assert.Equal(t, "CREDENTIALS_UNAVAILABLE", account.QueryError)
 	assert.Positive(t, account.NextCheck)
 	require.NoError(t, model.DeleteBalanceMonitor(ctx, account.Id))
+}
+
+func TestBalanceConcurrentLastRoute(t *testing.T) {
+	db := useProviderPluginDatabase(t)
+	require.NoError(t, db.AutoMigrate(&model.ChannelBalanceMonitor{}, &model.SystemTask{}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Migrator().DropTable(&model.ChannelBalanceMonitor{}, &model.SystemTask{}))
+	})
+	ctx := t.Context()
+	var monitors [2]model.ChannelBalanceMonitor
+	for i := range monitors {
+		c := model.Channel{Group: "default", Models: "a"}
+		require.NoError(t, db.Create(&c).Error)
+		require.NoError(t, c.AddAbilities(db))
+		monitors[i] = model.ChannelBalanceMonitor{Threshold: 10, Balance: new(float64)}
+		require.NoError(t, monitors[i].SaveBindings(ctx, []int{c.Id}))
+	}
+	stale := monitors[0]
+	require.NoError(t, monitors[0].Store(ctx))
+	_, err := stale.ReconcileBalanceChannels(ctx)
+	require.ErrorIs(t, err, model.ErrMonitorChanged)
+	var wg sync.WaitGroup
+	for i := range monitors {
+		wg.Go(func() {
+			_, err := monitors[i].ReconcileBalanceChannels(ctx)
+			assert.NoError(t, err)
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, 1, len(monitors[0].DisabledIDs)+len(monitors[1].DisabledIDs))
+	assert.Equal(t, 1, len(monitors[0].ProtectedIDs)+len(monitors[1].ProtectedIDs))
+	var n int64
+	require.NoError(t, db.Model(&model.Ability{}).Where("enabled = ?", true).Count(&n).Error)
+	assert.EqualValues(t, 1, n)
 }
 
 func TestBalanceMailUpgrade(t *testing.T) {

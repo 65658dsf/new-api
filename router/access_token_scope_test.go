@@ -81,6 +81,7 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 	"GET /api/channel/balance-monitors/mail":         authz.ChannelRead,
 	"POST /api/channel/balance-monitors/mail":        authz.ChannelSensitiveWrite,
 	"GET /api/channel/balance-monitors":              authz.ChannelRead,
+	"GET /api/channel/balance-monitors/channels":     authz.ChannelRead,
 	"POST /api/channel/balance-monitors":             authz.ChannelSensitiveWrite,
 	"POST /api/channel/balance-monitors/:id":         authz.ChannelSensitiveWrite,
 	"POST /api/channel/balance-monitors/:id/delete":  authz.ChannelSensitiveWrite,
@@ -202,6 +203,8 @@ func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 	engine := gin.New()
 	SetApiRouter(engine)
 	const path = "/api/channel/balance-monitors"
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	require.NoError(t, model.DB.Create(&model.Channel{Name: "fixture", Key: "sk-private-channel"}).Error)
 	const payload = `{"name":"fixture","base_url":"https://upstream.example","email":"admin@example.org","token":"sk-upstream","client_id":"app","client_secret":"app-secret","threshold":5000,"interval_seconds":60,"enabled":false}`
 	for _, tc := range []struct {
 		name           string
@@ -216,11 +219,16 @@ func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 		{"mail-read", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "/mail", http.StatusOK},
 		{"write", common.RoleRootUser, authz.ChannelSensitiveWrite, http.MethodPost, "", http.StatusOK},
 		{"read", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "", http.StatusOK},
+		{"options", common.RoleAdminUser, authz.ChannelRead, http.MethodGet, "/channels", http.StatusOK},
+		{"bind-denied", common.RoleRootUser, authz.ChannelSensitiveWrite, http.MethodPost, "/1", http.StatusForbidden},
 		{"edit", common.RoleRootUser, authz.ChannelRead, http.MethodPost, "/1", http.StatusForbidden},
 		{"trigger", common.RoleAdminUser, authz.ChannelRead, http.MethodPost, "/1/test-email", http.StatusForbidden},
 		{"delete", common.RoleAdminUser, authz.ChannelRead, http.MethodPost, "/1/delete", http.StatusForbidden},
 	} {
 		req := httptest.NewRequest(tc.method, path+tc.suffix, strings.NewReader(payload))
+		if tc.name == "bind-denied" {
+			req = httptest.NewRequest(tc.method, path+tc.suffix, strings.NewReader(strings.Replace(payload, "{", `{"channel_ids":[1],`, 1)))
+		}
 		req.Header.Set("Content-Type", "application/json")
 		if tc.role != 0 {
 			authorizeDashboardRequest(t, req, tc.name, tc.role, service.AccessTokenScopeOf(tc.grant))
@@ -230,6 +238,7 @@ func TestBalanceMonitorPermissionsAndCredentialRedaction(t *testing.T) {
 		require.Equal(t, tc.want, recorder.Code, tc.name)
 		body := recorder.Body.String()
 		assert.NotContains(t, body, "sk-upstream")
+		assert.NotContains(t, body, "sk-private-channel")
 		assert.NotContains(t, body, "app-secret")
 		if tc.want == http.StatusOK {
 			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")

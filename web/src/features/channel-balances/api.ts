@@ -21,7 +21,10 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { MailForm, MonitorForm } from './lib/schema'
 
-export type Monitor = Omit<MonitorForm, 'token'> & {
+export type Monitor = Omit<MonitorForm, 'token' | 'channel_ids'> & {
+  channel_ids: number[] | null
+  disabled_ids: number[] | null
+  protected_ids: number[] | null
   email: string
   client_id: string
   id: number
@@ -37,6 +40,14 @@ export type Monitor = Omit<MonitorForm, 'token'> & {
 export type MonitorAction = 'check' | 'test-email' | 'delete'
 const endpoint = '/api/channel/balance-monitors'
 export const monitorQueryKey = ['channel-balances'] as const
+export type LocalChannel = { id: number; name: string }
+export async function listLocalChannels({ signal }: { signal: AbortSignal }) {
+  const response = await api.get<{ success: boolean; data: LocalChannel[] }>(
+    `${endpoint}/channels`,
+    { signal }
+  )
+  return requireServerSuccess(response.data).data
+}
 
 export type MailSettings = Omit<MailForm, 'client_secret'>
 export const mailQueryKey = [...monitorQueryKey, 'mail'] as const

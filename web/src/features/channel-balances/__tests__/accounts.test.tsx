@@ -31,6 +31,9 @@ import { ChannelBalances } from '../index'
 
 const originalAuth = useAuthStore.getState().auth
 const account: Monitor = {
+  channel_ids: null,
+  protected_ids: null,
+  disabled_ids: null,
   id: 7,
   provider: 'newapi',
   name: 'Relay',
@@ -50,6 +53,7 @@ const account: Monitor = {
 }
 const path = '/api/channel/balance-monitors'
 let client: QueryClient
+let accounts: Monitor[]
 
 function openPage() {
   render(
@@ -60,6 +64,7 @@ function openPage() {
 }
 
 beforeEach(() => {
+  accounts = [account]
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   useAuthStore.setState({
     auth: {
@@ -67,21 +72,96 @@ beforeEach(() => {
       user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
     },
   })
-  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
-    data: {
-      success: true,
-      data:
-        url === `${path}/mail`
-          ? { email: account.email, client_id: account.client_id }
-          : [account],
-    },
-  }))
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === path) return { data: { success: true, data: accounts } }
+    if (url === `${path}/channels`) {
+      return {
+        data: {
+          success: true,
+          data: [
+            { id: 1, name: 'North' },
+            { id: 2, name: 'South' },
+          ],
+        },
+      }
+    }
+    return {
+      data: {
+        success: true,
+        data: { email: account.email, client_id: account.client_id },
+      },
+    }
+  })
 })
 afterEach(() => {
   cleanup()
   client.clear()
   vi.restoreAllMocks()
   useAuthStore.setState({ auth: originalAuth })
+})
+
+test('editing an account allows linking two local channels by name', async () => {
+  const user = userEvent.setup()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  openPage()
+  await user.click(await screen.findByRole('button', { name: 'Edit' }))
+  const picker = await screen.findByRole('combobox', {
+    name: 'Linked channels',
+  })
+  await waitFor(() => expect(picker).toBeEnabled())
+  await user.click(picker)
+  await user.click(await screen.findByRole('option', { name: /North/ }))
+  await user.click(await screen.findByRole('option', { name: /South/ }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      `${path}/7`,
+      expect.objectContaining({ channel_ids: [1, 2] })
+    )
+  )
+})
+
+test('the account distinguishes a stopped channel from the remaining route and allows unlinking', async () => {
+  const user = userEvent.setup()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  accounts = [
+    { ...account, channel_ids: [1, 2], disabled_ids: [1], protected_ids: [2] },
+  ]
+  openPage()
+  expect(await screen.findByText(/Disabled by balance monitor/)).toBeVisible()
+  expect(await screen.findByText(/Kept online without a backup/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Edit' }))
+  const picker = await screen.findByRole('combobox', {
+    name: 'Linked channels',
+  })
+  await user.click(picker)
+  await user.click(await screen.findByRole('option', { name: /North/ }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      `${path}/7`,
+      expect.objectContaining({ channel_ids: [2] })
+    )
+  )
+})
+
+test('a channel already linked to another account is unavailable when creating an account', async () => {
+  accounts = [{ ...account, channel_ids: [1] }]
+  const user = userEvent.setup()
+  openPage()
+  await screen.findByText('Relay')
+  await user.click(screen.getByRole('button', { name: 'Add account' }))
+  await user.click(
+    await screen.findByRole('combobox', { name: 'Linked channels' })
+  )
+  expect(await screen.findByRole('option', { name: /South/ })).toBeVisible()
+  expect(screen.queryByRole('option', { name: /North/ })).toBeNull()
 })
 
 test('checking an account and testing delivery call independent endpoints and report delivery failures', async () => {
@@ -190,6 +270,7 @@ test('a Sub2API account only submits upstream and monitoring fields', async () =
   await user.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith(path, {
+      channel_ids: [],
       provider: 'sub2api',
       name: 'Second',
       base_url: 'https://second.example',

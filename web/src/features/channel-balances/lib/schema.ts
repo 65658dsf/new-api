@@ -43,6 +43,7 @@ export function monitorSchema(
         .min(60, invalid)
         .max(86400, invalid),
       enabled: z.boolean(),
+      channel_ids: z.array(z.number().int().positive()),
     })
     .superRefine((value, ctx) => {
       const base = value.base_url.replace(/\/+$/, '')

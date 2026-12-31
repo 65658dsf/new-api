@@ -142,11 +142,19 @@ func queryMonitorBalance(ctx context.Context, provider, base, token string) (flo
 }
 
 func monitorAlertText(m *model.ChannelBalanceMonitor) string {
-	return i18n.Translate("", i18n.MsgBalanceAlertSubject) + "\n" + i18n.Translate("", i18n.MsgBalanceAlertBody, map[string]any{
+	text := i18n.Translate("", i18n.MsgBalanceAlertSubject) + "\n" + i18n.Translate("", i18n.MsgBalanceAlertBody, map[string]any{
 		"Name":      m.Name,
 		"Balance":   strconv.FormatFloat(*m.Balance, 'f', -1, 64),
 		"Threshold": strconv.FormatFloat(m.Threshold, 'f', -1, 64),
 	})
+	if len(m.ProtectedIDs) > 0 {
+		var ids []string
+		for _, id := range m.ProtectedIDs {
+			ids = append(ids, "#"+strconv.Itoa(id))
+		}
+		text += "\n" + i18n.Translate("", i18n.MsgBalanceProtected, map[string]any{"IDs": strings.Join(ids, ", ")})
+	}
+	return text
 }
 
 func sendMonitorMail(ctx context.Context, m *model.ChannelBalanceMonitor, secret, key, subject, text string) string {

@@ -46,6 +46,7 @@ import {
   type MailSettings,
   mailQueryKey,
   listMonitors,
+  listLocalChannels,
   type Monitor,
   monitorQueryKey,
   runMonitor,
@@ -61,6 +62,11 @@ export function ChannelBalances() {
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  const canOperate = hasPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.CHANNEL,
+    ADMIN_PERMISSION_ACTIONS.OPERATE
+  )
   const [editing, setEditing] = useState<Monitor | null>()
   const [showMail, setShowMail] = useState(false)
   const mail = useQuery({
@@ -75,6 +81,22 @@ export function ChannelBalances() {
     refetchInterval: 10000,
     retry: false,
   })
+  const channels = useQuery({
+    queryKey: [...monitorQueryKey, 'channels'],
+    queryFn: listLocalChannels,
+    enabled:
+      editing !== undefined ||
+      !!accounts.data?.some((account) => account.channel_ids?.length),
+    retry: false,
+  })
+  const channelNames = new Map(
+    channels.data?.map((channel) => [channel.id, channel.name])
+  )
+  const taken = new Set(
+    accounts.data?.flatMap((row) =>
+      row.id === editing?.id ? [] : (row.channel_ids ?? [])
+    )
+  )
   return (
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Channel balances')}</SectionPageLayout.Title>
@@ -99,7 +121,7 @@ export function ChannelBalances() {
       <SectionPageLayout.Content>
         <p className='text-muted-foreground mb-5 text-sm'>
           {t(
-            'Checks send one alert at or below the threshold. Alerts reset after recovery.'
+            'Without linked channels, checks email the admin once at or below the threshold. Alerts reset after recovery.'
           )}
         </p>
         {mail.isError && (
@@ -135,9 +157,14 @@ export function ChannelBalances() {
               <AccountCard
                 key={account.id}
                 account={account}
+                channelNames={channelNames}
                 sender={mail.data}
                 checking={account.busy_until * 1000 > accounts.dataUpdatedAt}
-                onEdit={canManage ? () => setEditing(account) : undefined}
+                onEdit={
+                  canManage && (canOperate || !account.channel_ids?.length)
+                    ? () => setEditing(account)
+                    : undefined
+                }
               />
             ))}
           </div>
@@ -145,6 +172,13 @@ export function ChannelBalances() {
         {editing !== undefined && canManage && (
           <AccountDialog
             account={editing ?? undefined}
+            channels={channels.data?.filter(
+              (channel) => !taken.has(channel.id)
+            )}
+            onRetry={
+              channels.isError ? () => void channels.refetch() : undefined
+            }
+            canOperate={canOperate}
             onClose={() => setEditing(undefined)}
           />
         )}
@@ -155,11 +189,13 @@ export function ChannelBalances() {
 
 function AccountCard({
   account,
+  channelNames,
   checking,
   sender,
   onEdit,
 }: {
   account: Monitor
+  channelNames: Map<number, string>
   sender: MailSettings | undefined
   checking: boolean
   onEdit?: (() => void) | undefined
@@ -179,8 +215,16 @@ function AccountCard({
         return
       }
       const status = result?.status
-      if (status === 'normal') toast.success(t('Balance above threshold'))
-      else if (status === 'accepted') {
+      if (
+        status === 'normal' &&
+        result?.account.balance === result?.account.threshold
+      ) {
+        toast.info(t('No changes'))
+      } else if (status === 'normal') {
+        toast.success(t('Balance above threshold'))
+      } else if (status === 'channels_disabled') {
+        toast.success(t('Disabled by balance monitor'))
+      } else if (status === 'accepted') {
         toast.success(t('Email accepted by provider'))
       } else if (
         status === 'suppressed' &&
@@ -214,7 +258,10 @@ function AccountCard({
     sender?.client_id &&
     (sender.client_id !== account.client_id || sender.email !== account.email)
   const mail = destinationChanged ? '' : account.mail_status
-  const low = balance !== null && balance <= threshold
+  const low =
+    balance !== null &&
+    (balance < threshold ||
+      (!account.channel_ids?.length && balance === threshold))
   const busy = mutation.isPending || checking
   let lastMail = mail
   if (mail === 'MAIL_NOT_CONFIGURED') lastMail = t('Not configured')
@@ -223,6 +270,9 @@ function AccountCard({
     lastMail = t('Delivery uncertain. Automatic retries paused.')
   }
   let errorMessage = problem
+  if (problem === 'CHANNEL_UPDATE_FAILED') {
+    errorMessage = t('Could not update linked channels.')
+  }
   if (problem === 'SUB2API_WALLET_MISSING') {
     errorMessage = t(
       'Sub2API did not return a wallet balance. Use a wallet API key without a quota limit.'
@@ -270,6 +320,30 @@ function AccountCard({
         <dl className='[&_dt]:text-muted-foreground grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 text-sm [&_dd]:text-end [&_dd]:wrap-anywhere'>
           <dt>{t('Alert threshold')}</dt>
           <dd>{formatCurrencyFromUSD(threshold, currency)}</dd>
+          {!!account.channel_ids?.length && (
+            <>
+              <dt>{t('Linked channels')}</dt>
+              <dd>
+                {account.channel_ids.map((channelId) => (
+                  <div key={channelId}>
+                    #{channelId} {channelNames.get(channelId)}
+                    {account.disabled_ids?.includes(channelId) && (
+                      <span className='text-destructive'>
+                        {' '}
+                        · {t('Disabled by balance monitor')}
+                      </span>
+                    )}
+                    {account.protected_ids?.includes(channelId) && (
+                      <span className='text-warning'>
+                        {' '}
+                        · {t('Kept online without a backup')}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </dd>
+            </>
+          )}
           <dt>{t('Admin email')}</dt>
           <dd>{recipient || t('Not configured')}</dd>
           <dt>{t('Last check')}</dt>
@@ -350,10 +424,19 @@ function AccountCard({
               open={deleting}
               onOpenChange={setDeleting}
               title={t('Delete Account')}
-              desc={t(
-                'Stop monitoring {{name}} and delete its saved credentials?',
-                { name: account.name }
-              )}
+              desc={[
+                t(
+                  'Stop monitoring {{name}} and delete its saved credentials?',
+                  { name: account.name }
+                ),
+                account.disabled_ids?.length
+                  ? t(
+                      'Unlinking or deleting the account leaves disabled channels off.'
+                    )
+                  : '',
+              ]
+                .join(' ')
+                .trim()}
               confirmText={t('Delete')}
               destructive
               isLoading={mutation.isPending}

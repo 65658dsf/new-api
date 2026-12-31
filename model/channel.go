@@ -959,7 +959,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 			//return true
 		} else {
 			// 如果缓存渠道存在，且状态已是目标状态，直接返回
-			if channelCache.Status == status {
+			if channelCache.Status == status && status != common.ChannelStatusManuallyDisabled {
 				return false
 			}
 			CacheUpdateChannelStatus(channelId, status)
@@ -993,7 +993,8 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		overridesKeyExhaustion := channel.ChannelInfo.IsMultiKey && usingKey == "" &&
 			status == common.ChannelStatusManuallyDisabled && reason != ChannelStatusReasonAllKeysDisabled &&
 			channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled
-		if channel.Status == status && !overridesKeyExhaustion {
+		overridesMonitor := usingKey == "" && status == common.ChannelStatusManuallyDisabled && channel.hasBalanceDisableReason()
+		if channel.Status == status && !overridesKeyExhaustion && !overridesMonitor {
 			return nil, nil
 		}
 
@@ -1052,7 +1053,7 @@ func DisableChannelByTag(tag string) error {
 		return err
 	}
 	for _, channel := range channels {
-		if channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
+		if channel.hasBalanceDisableReason() || (channel.ChannelInfo.IsMultiKey && channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled) {
 			if !UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual tag operation") {
 				return fmt.Errorf("failed to disable channel #%d by tag", channel.Id)
 			}

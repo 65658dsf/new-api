@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -31,6 +32,9 @@ type ChannelBalanceMonitor struct {
 	NextCheck       int64    `json:"next_check" gorm:"index"`
 	BusyUntil       int64    `json:"busy_until"`
 	Revision        string   `json:"-"`
+	ChannelIDs      []int    `json:"channel_ids" gorm:"serializer:json;type:text"`
+	DisabledIDs     []int    `json:"disabled_ids" gorm:"serializer:json;type:text"`
+	ProtectedIDs    []int    `json:"protected_ids" gorm:"serializer:json;type:text"`
 }
 
 var ErrMonitorChanged = errors.New("balance monitor changed or is busy")
@@ -83,9 +87,12 @@ func GetBalanceMonitor(ctx context.Context, id int) (*ChannelBalanceMonitor, err
 // A compare-and-swap claims work across nodes without keeping a transaction
 // open during upstream HTTP calls. A crashed worker's lease expires.
 func (m *ChannelBalanceMonitor) Store(ctx context.Context) error {
+	return m.store(DB.WithContext(ctx))
+}
+
+func (m *ChannelBalanceMonitor) store(db *gorm.DB) error {
 	previous := m.Revision
 	m.Revision = common.GetUUID()
-	db := DB.WithContext(ctx)
 	if m.Id == 0 {
 		return db.Create(m).Error
 	}

@@ -63,6 +63,7 @@ const (
 
 	MsgBalanceAlertSubject = "email.balance_alert.subject"
 	MsgBalanceAlertBody    = "email.balance_alert.body"
+	MsgBalanceProtected    = "email.balance_alert.protected"
 	MsgBalanceTestSubject  = "email.balance_test.subject"
 	MsgBalanceTestBody     = "email.balance_test.body"
 

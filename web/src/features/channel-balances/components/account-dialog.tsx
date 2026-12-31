@@ -23,11 +23,14 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
+import { ErrorState } from '@/components/error-state'
+import { MultiSelect } from '@/components/multi-select'
 import { PasswordInput } from '@/components/password-input'
 import { Button } from '@/components/ui/button'
 import {
   Form,
   FormControl,
+  FormDescription,
   FormField,
   FormItem,
   FormLabel,
@@ -40,14 +43,25 @@ import { Switch } from '@/components/ui/switch'
 import { markServerErrorHandled } from '@/lib/handle-server-error'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
-import { type Monitor, monitorQueryKey, saveMonitor } from '../api'
+import {
+  type LocalChannel,
+  type Monitor,
+  monitorQueryKey,
+  saveMonitor,
+} from '../api'
 import { type MonitorForm, monitorSchema } from '../lib/schema'
 
 export function AccountDialog({
   account,
+  channels,
+  onRetry,
+  canOperate,
   onClose,
 }: {
   account?: Monitor
+  channels?: LocalChannel[]
+  onRetry?: () => void
+  canOperate: boolean
   onClose: () => void
 }) {
   const { t } = useTranslation()
@@ -62,6 +76,7 @@ export function AccountDialog({
       threshold: account?.threshold ?? 10,
       interval_seconds: account?.interval_seconds ?? 300,
       enabled: account?.enabled ?? true,
+      channel_ids: account?.channel_ids ?? [],
     },
   })
   const { isSubmitting, errors } = form.formState
@@ -200,6 +215,49 @@ export function AccountDialog({
               )}
             />
           ))}
+          {canOperate && (
+            <FormField
+              control={form.control}
+              name='channel_ids'
+              render={({ field }) => (
+                <FormItem className='min-w-0 sm:col-span-2'>
+                  <FormLabel>
+                    {t('Linked channels')} · {t('Optional')}
+                  </FormLabel>
+                  <FormControl>
+                    <MultiSelect
+                      options={(channels ?? []).map((channel) => ({
+                        label: `#${channel.id} ${channel.name}`,
+                        value: String(channel.id),
+                      }))}
+                      selected={field.value.map(String)}
+                      onChange={(values) => field.onChange(values.map(Number))}
+                      placeholder={
+                        channels ? t('Linked channels') : t('Loading...')
+                      }
+                      emptyText={t('No channels found')}
+                      disabled={!channels || isSubmitting}
+                      maxVisibleChips={5}
+                    />
+                  </FormControl>
+                  {onRetry && <ErrorState onRetry={onRetry} />}
+                  <FormDescription>
+                    {t(
+                      'Below the threshold, disable linked channels with backups. Keep the last channel for each group and model online and email the admin. Above the threshold, restore only channels disabled by this monitor.'
+                    )}
+                  </FormDescription>
+                  {!!account?.disabled_ids?.length && (
+                    <p className='text-warning text-sm'>
+                      {t(
+                        'Unlinking or deleting the account leaves disabled channels off.'
+                      )}
+                    </p>
+                  )}
+                  <FormMessage />
+                </FormItem>
+              )}
+            />
+          )}
           <FormField
             control={form.control}
             name='enabled'

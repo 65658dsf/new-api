@@ -49,6 +49,7 @@ relay.upstream_no_output: "The upstream ended the response without returning any
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"
 email.balance_alert.subject: "Low New API account balance"
+email.balance_alert.protected: "These channels remain enabled because a backup route could not be confirmed: {{.IDs}}."
 email.balance_alert.body: "The balance for {{.Name}} is {{.Balance}} USD, at or below the alert threshold of {{.Threshold}} USD. Please top up your account."
 email.balance_test.subject: "New API balance alert test"
 email.balance_test.body: "This is a test of the balance alert settings for {{.Name}}."
